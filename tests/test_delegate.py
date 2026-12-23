@@ -247,5 +247,246 @@ class RedactTests(unittest.TestCase):
         self.assertEqual(delegate.redact("got fake-value-123456, DEBUG=1", values), "got [secret], DEBUG=1")
 
 
+class FallbackAndSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.runs = self.base / "runs"
+        self.runs.mkdir()
+        self.work = self.base / "work"
+        self.work.mkdir()
+        self.brief = self.base / "brief.md"
+        self.brief.write_text("do the task", encoding="utf-8")
+        p = mock.patch.object(delegate, "RUNS", str(self.runs))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _mock_pick_env(self, offered, left):
+        return (
+            mock.patch.object(delegate, "find_agy", return_value="/fake/agy"),
+            mock.patch.object(delegate, "sh", return_value=(0, "\n".join(f"{m}\tdesc" for m in offered))),
+            mock.patch.object(delegate, "quota", return_value=(left, ["agy: ok", "gpt: ok"])),
+        )
+
+    def _run_with_workers(self, args, scripts_by_call, offered, left):
+        seen = []
+
+        def _command(a, prompt, root, rundir):
+            seen.append((a.agent, a.model, a.effort))
+            code = scripts_by_call[len(seen) - 1]
+            return [sys.executable, "-c", code], None
+
+        p1, p2, p3 = self._mock_pick_env(offered, left)
+        buf = io.StringIO()
+        with p1, p2, p3, mock.patch.object(delegate, "command", side_effect=_command), redirect_stdout(buf):
+            rc = delegate.run(args)
+        return rc, buf.getvalue(), seen
+
+    def test_fallback_on_model_rejected_and_not_recognized_keeps_logs(self):
+        offered = ["gemini-4-neon-medium", "gemini-helium-high"]
+        left = {"agy": 80, "gpt": 80}
+        workers = [
+            "import sys; sys.stderr.write('Error: invalid model selection\\n'); sys.exit(1)",
+            "import json, sys; print(json.dumps({'type': 'error', 'message': 'model not recognized'})); sys.exit(1)",
+            "import json, pathlib; pathlib.Path('ok.txt').write_text('hi\\n'); print(json.dumps({'conversation_id': 'c3', 'response': 'done'}))",
+        ]
+        args = make_run_args(self.work, self.brief, level="normal", agent=None, model=None, write=True)
+        rc, out, seen = self._run_with_workers(args, workers, offered, left)
+        self.assertEqual(rc, 0)
+        self.assertEqual([m for _, m, _ in seen], ["gemini-4-neon-medium", "gpt-6.2-sol", "gemini-helium-high"])
+        self.assertIn("FALLBACK: gemini-4-neon-medium: model rejected -> gpt-6.2-sol", out)
+        self.assertIn("FALLBACK: gpt-6.2-sol: model rejected -> gemini-helium-high", out)
+        self.assertIn("DONE ", out)
+        rundirs = [d for d in self.runs.iterdir() if d.is_dir() and d.name != "locks"]
+        self.assertEqual(len(rundirs), 3)
+        for d in rundirs:
+            self.assertTrue((d / "log.txt").exists())
+
+    def test_fallback_on_denied_permission_write_and_readonly(self):
+        offered = ["gemini-4-neon-medium", "gemini-helium-high"]
+        left = {"agy": 80}
+        # Write run: denied action + no file change -> falls back even on exit 0
+        workers = [
+            "import json; print(json.dumps({'conversation_id': 'c1', 'response': 'cannot edit', 'denied_actions': [{'action': 'edit_file'}]}))",
+            "import json, pathlib; pathlib.Path('x.txt').write_text('ok\\n'); print(json.dumps({'conversation_id': 'c2', 'response': 'fixed'}))",
+        ]
+        args = make_run_args(self.work, self.brief, level="normal", agent=None, model=None, write=True)
+        rc, out, seen = self._run_with_workers(args, workers, offered, left)
+        self.assertEqual(rc, 0)
+        self.assertEqual([m for _, m, _ in seen], ["gemini-4-neon-medium", "gemini-helium-high"])
+        self.assertIn("FALLBACK: gemini-4-neon-medium: tool permission denied -> gemini-helium-high", out)
+
+        # Read-only run: denied action + empty response -> falls back
+        workers_ro_fail = [
+            "import json; print(json.dumps({'conversation_id': 'c1', 'response': '', 'denied_actions': [{'action': 'shell'}]}))",
+            "import json; print(json.dumps({'conversation_id': 'c2', 'response': 'answer at a.py:1'}))",
+        ]
+        args_ro_fail = make_run_args(self.work, self.brief, level="normal", agent=None, model=None, write=False)
+        rc_rof, out_rof, seen_rof = self._run_with_workers(args_ro_fail, workers_ro_fail, offered, left)
+        self.assertEqual(rc_rof, 0)
+        self.assertEqual(len(seen_rof), 2)
+        self.assertIn("FALLBACK: gemini-4-neon-medium: tool permission denied -> gemini-helium-high", out_rof)
+
+        # Read-only run with denied action + usable response does NOT fall back
+        workers_ro = [
+            "import json; print(json.dumps({'conversation_id': 'c1', 'response': 'answer at a.py:1', 'denied_actions': [{'action': 'shell'}]}))",
+        ]
+        args_ro = make_run_args(self.work, self.brief, level="normal", agent=None, model=None, write=False)
+        rc_ro, out_ro, seen_ro = self._run_with_workers(args_ro, workers_ro, offered, left)
+        self.assertEqual(rc_ro, 0)
+        self.assertEqual(len(seen_ro), 1)
+        self.assertNotIn("FALLBACK:", out_ro)
+
+    def test_fallback_on_empty_output_and_exit_3_when_exhausted(self):
+        offered = ["gemini-4-hydrogen-medium"]
+        left = {"agy": 80}
+        workers = [""]
+        args = make_run_args(self.work, self.brief, level="easy", agent=None, model=None, write=False)
+        p1, p2, p3 = self._mock_pick_env(offered, left)
+        buf = io.StringIO()
+        with p1, p2, p3, mock.patch.object(delegate, "command", side_effect=fake_worker_cmd(workers[0])), redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                delegate.run(args)
+        self.assertEqual(ctx.exception.code, 3)
+        self.assertIn("NOBODY AVAILABLE", buf.getvalue())
+        self.assertNotIn("FALLBACK:", buf.getvalue())
+
+    def test_no_fallback_after_files_changed_timeout_verify_or_continue(self):
+        offered = ["gemini-4-neon-medium", "gemini-helium-high"]
+        left = {"agy": 80}
+
+        # 1) Files changed + empty output -> NO fallback
+        w_changed = "import pathlib; pathlib.Path('dirty.txt').write_text('changed\\n')"
+        args1 = make_run_args(self.work, self.brief, level="normal", agent=None, model=None, write=True)
+        rc1, out1, seen1 = self._run_with_workers(args1, [w_changed], offered, left)
+        self.assertEqual(rc1, 1)
+        self.assertEqual(len(seen1), 1)
+        self.assertNotIn("FALLBACK:", out1)
+
+        # 2) Failing --verify -> NO fallback
+        w_ok = "import json; print(json.dumps({'conversation_id': 'c1', 'response': 'done'}))"
+        args2 = make_run_args(
+            self.work, self.brief, level="normal", agent=None, model=None, write=False,
+            verify=[f'"{sys.executable}" -c "import sys; sys.exit(1)"'],
+        )
+        rc2, out2, seen2 = self._run_with_workers(args2, [w_ok], offered, left)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(len(seen2), 1)
+        self.assertNotIn("FALLBACK:", out2)
+        self.assertIn("CHECK FAIL (1):", out2)
+
+        # 3) Timeout -> NO fallback
+        w_sleep = "import time; time.sleep(5)"
+        args3 = make_run_args(self.work, self.brief, level="normal", agent=None, model=None, write=False, timeout=0.005)
+        rc3, out3, seen3 = self._run_with_workers(args3, [w_sleep], offered, left)
+        self.assertEqual(rc3, 1)
+        self.assertEqual(len(seen3), 1)
+        self.assertIn("TIMED OUT", out3)
+        self.assertNotIn("FALLBACK:", out3)
+
+        # 4) --continue -> NO fallback even on empty output
+        prev = self.runs / "prev-run"
+        prev.mkdir()
+        (prev / "meta.json").write_text(json.dumps({
+            "dir": str(self.work), "write": False, "session": "s1",
+            "agent": "agy", "model": "gemini-4-neon-medium", "effort": None,
+            "allow": [], "verify": [],
+        }), encoding="utf-8")
+        args4 = make_run_args(self.work, self.brief, level="normal", cont="prev-run", agent=None, model=None, write=False)
+        rc4, out4, seen4 = self._run_with_workers(args4, [""], offered, left)
+        self.assertEqual(rc4, 1)
+        self.assertEqual(len(seen4), 1)
+        self.assertNotIn("FALLBACK:", out4)
+
+    def test_fallback_secrets_cleanup_lock_and_undo(self):
+        (self.work / ".env").write_text("S=KEEP_SECRET_111\n", encoding="utf-8")
+        (self.work / "app.txt").write_text("before\n", encoding="utf-8")
+        offered = ["gemini-4-neon-medium", "gemini-helium-high"]
+        left = {"agy": 80}
+        workers = [
+            "",  # attempt 1: empty output -> fallback
+            "import json, pathlib; pathlib.Path('app.txt').write_text('after\\n'); print(json.dumps({'conversation_id': 'c2', 'response': 'done'}))",
+        ]
+        args = make_run_args(self.work, self.brief, level="normal", agent=None, model=None, write=True)
+        rc, out, seen = self._run_with_workers(args, workers, offered, left)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen), 2)
+
+        # Lock must be released after run() returns
+        lock = delegate.lock_dir(str(self.work))
+        lock.close()
+
+        # Both attempt logs exist; secret copies cleaned from both attempts
+        rundirs = sorted(d for d in self.runs.iterdir() if d.is_dir() and d.name != "locks")
+        self.assertEqual(len(rundirs), 2)
+        for d in rundirs:
+            self.assertTrue((d / "log.txt").exists())
+            self.assertFalse((d / "before" / ".env").exists())
+
+        # Extract reported run_id from DONE line and verify undo restores app.txt
+        done_line = next(l for l in out.splitlines() if l.startswith("DONE "))
+        reported_id = done_line.split()[1]
+        undo_buf = io.StringIO()
+        with redirect_stdout(undo_buf):
+            delegate.undo(argparse.Namespace(run_id=reported_id))
+        self.assertEqual((self.work / "app.txt").read_text(encoding="utf-8"), "before\n")
+
+    def test_level_vs_agent_model_effort_overrides(self):
+        offered = ["gemini-4-carbon-high", "gemini-4-neon-xhigh"]
+        left = {"agy": 80, "gpt": 80}
+        w_ok = "import json; print(json.dumps({'conversation_id': 'c1', 'response': 'ok'}))"
+
+        # 1) --agent + --model wins over --level (no pick, no fallback)
+        args_explicit = make_run_args(
+            self.work, self.brief, level="hard", agent="agy", model="custom-model", effort="low", write=False,
+        )
+        w_bad = "import sys; sys.stderr.write('invalid model selection\\n'); sys.exit(1)"
+        buf = io.StringIO()
+        seen = []
+        def _cmd(a, prompt, root, rundir):
+            seen.append((a.agent, a.model, a.effort))
+            return [sys.executable, "-c", w_bad], None
+        with mock.patch.object(delegate, "pick", side_effect=AssertionError("pick must not be called")), \
+             mock.patch.object(delegate, "command", side_effect=_cmd), redirect_stdout(buf):
+            rc = delegate.run(args_explicit)
+        self.assertEqual(rc, 1)
+        self.assertEqual(seen, [("agy", "custom-model", "low")])
+        self.assertNotIn("FALLBACK:", buf.getvalue())
+
+        # 2) --agent alone limits pick() to that agent (and fallback stays in that agent)
+        args_agent = make_run_args(
+            self.work, self.brief, level="hard", agent="agy", model=None, effort=None, write=False,
+        )
+        workers = ["", w_ok]
+        rc, out, seen = self._run_with_workers(args_agent, workers, offered, left)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [("agy", "gemini-4-carbon-high", None), ("agy", "gemini-4-neon-xhigh", None)])
+
+        # 3) --model without --agent is an error (even with --level)
+        args_no_agent = make_run_args(self.work, self.brief, level="hard", agent=None, model="some-model", write=False)
+        with self.assertRaises(SystemExit) as ctx:
+            delegate.run(args_no_agent)
+        self.assertIn("--agent", str(ctx.exception))
+
+        # 4) explicit --effort replaces the level's effort (on initial pick and fallback)
+        args_effort = make_run_args(
+            self.work, self.brief, level="hard", agent=None, model=None, effort="low", write=False,
+        )
+        workers = ["", w_ok]
+        rc, out, seen = self._run_with_workers(args_effort, workers, offered, left)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [("gpt", "gpt-6.3-astra", "low"), ("agy", "gemini-4-carbon-high", "low")])
+
+
+class TestRealRejectionMessage(unittest.TestCase):
+    def test_codex_unsupported_model_is_a_rejection(self):
+        out = '{"type": "turn.failed"}'
+        text = "The 'x' model is not supported when using Codex with a ChatGPT account."
+        a = argparse.Namespace(agent="gpt", write=True)
+        self.assertEqual(delegate.fallback_reason(a, 1, False, out, "", text, [], []), "model rejected")
+        self.assertIsNone(delegate.fallback_reason(a, 1, False, out, "", text, [], [("edit", "a.py", "")]))
+
+
 if __name__ == "__main__":
     unittest.main()

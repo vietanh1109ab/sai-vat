@@ -23,7 +23,10 @@ The script also accepts a brief on stdin. It checks quota, picks a model, runs t
   does this automatically. Use `--main codex` or `--main claude` if running from another location.
 - `--level`: `easy` (find, summarise, boilerplate), `normal` (clear feature or fix), `hard` (unclear bug, many files,
   tricky logic), `design` (UI), `review` (second opinion; add `--skip <vendor that wrote it>`). Use the lowest that fits.
-  A model named by the user or a memory wins: `--agent gpt --model <id> --effort high`.
+  A model named by the user or a memory wins over `--level` (no fallback): `--agent gpt --model <id> --effort high`.
+  With `--level`, `--agent` alone restricts the pick to that agent, `--effort` overrides the level's effort, and a
+  no-change failure from a rejected model, auto-denied tool permission with no usable result, or empty output
+  automatically falls back to the next candidate (exit 3 if none left).
 - No `--write` = read-only. `--verify` repeats. `--allow "<cmd>"` lets agy run one more exact command. `--image <file>`.
 - `--continue <run id>` sends a correction to the same worker. `undo <run id>` reverts a run. `check` shows quota only.
 - For long jobs use background execution when supported and wait for completion. One writer per folder. Read-only runs can be parallel.

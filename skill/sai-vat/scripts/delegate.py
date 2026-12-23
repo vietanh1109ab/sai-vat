@@ -153,21 +153,22 @@ def candidates(level, main):
     return choices
 
 
-def pick(level, skip, main=MAIN):
+def pick(level, skip=None, main=MAIN, agent=None, tried=()):
     offered = []  # what agy offers depends on the account signed in
     t = threading.Thread(target=lambda: offered.extend(sh([find_agy() or "agy", "models"])[1].split()))
     t.start()
     left, lines = quota()
     t.join()
     fallback = None
-    for agent, model, effort, need in candidates(level, main):
-        key = "agy-claude" if agent == "agy" and model.startswith("claude") else agent
-        if agent == skip or (agent != "gpt" and model not in offered) or key not in left:
+    for cand_agent, model, effort, need in candidates(level, main):
+        key = "agy-claude" if cand_agent == "agy" and model.startswith("claude") else cand_agent
+        if (cand_agent == skip or (agent and cand_agent != agent) or model in tried
+                or (cand_agent != "gpt" and model not in offered) or key not in left):
             continue
         if left[key] is None:
-            fallback = fallback or (agent, model, effort)
+            fallback = fallback or (cand_agent, model, effort)
         elif left[key] >= need:
-            return agent, model, effort
+            return cand_agent, model, effort
     if fallback:
         return fallback
     print(f"NOBODY AVAILABLE for '{level}'. Ask the user before doing it yourself or using another level.\n"
@@ -448,7 +449,40 @@ def parse(a, out, rundir):
     return session, text.strip(), tokens, warn
 
 
+def is_json_error(agent, out):
+    if agent == "agy":
+        try:
+            e = json.loads(out[out.index("{"):])
+            return bool(e.get("error")) and not (e.get("response") or e.get("result"))
+        except ValueError:
+            return False
+    had_err, completed = False, False
+    for line in out.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        had_err = had_err or e.get("type") in ("error", "turn.failed")
+        completed = completed or e.get("type") == "turn.completed"
+    return had_err and not completed
+
+
+def fallback_reason(a, code, timed_out, out, err, text, warn, changes):
+    if timed_out or changes:
+        return None
+    failed = code != 0 or not text or is_json_error(a.agent, out)
+    blob = f"{text}\n{out}\n{err}".lower()
+    if failed and any(s in blob for s in ("invalid model selection", "not recognized", "model is not supported")):
+        return "model rejected"
+    if any(w.startswith("denied actions:") for w in warn) and (failed or a.write):
+        return "tool permission denied"
+    if not text:
+        return "no output"
+    return None
+
+
 def run(a):
+    from_level, only_agent, user_effort = False, None, a.effort
     if a.cont:
         with open(os.path.join(RUNS, os.path.basename(a.cont), "meta.json"), encoding="utf-8") as fh:
             m = json.load(fh)
@@ -456,9 +490,15 @@ def run(a):
         a.session, a.allow, a.verify = m["session"], a.allow or m["allow"], a.verify or m["verify"]
     elif not a.dir:
         sys.exit("ERROR: --dir is missing")
+    elif a.model and not a.agent:
+        sys.exit("ERROR: --model requires --agent")
+    elif a.agent and a.model:
+        pass
     elif a.level:
-        a.agent, a.model, a.effort = pick(a.level, a.skip, a.main)
-    elif not (a.agent and a.model):
+        from_level, only_agent = True, a.agent
+        a.agent, a.model, effort = pick(a.level, a.skip, a.main, agent=only_agent)
+        a.effort = user_effort or effort
+    else:
         sys.exit("ERROR: give --level, or --agent with --model, or --continue")
     root = os.path.abspath(a.dir)
     if not os.path.isdir(root):
@@ -471,104 +511,126 @@ def run(a):
     if not brief:
         sys.exit("ERROR: the brief is empty")
     prune()
+    a.allow = list(dict.fromkeys(a.allow + (a.verify if a.write else [])))
     lock = lock_dir(root) if a.write else None
-    before, after, snap = None, None, ""
+    tried, attempt = set(), 0
     try:
-        run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{a.agent}-{os.getpid()}"
-        rundir = os.path.join(RUNS, run_id)
-        snap = os.path.join(rundir, "before")
-        os.makedirs(snap)
-        with open(os.path.join(rundir, "brief.md"), "w", encoding="utf-8") as fh:
-            fh.write(brief)
-        a.allow = list(dict.fromkeys(a.allow + (a.verify if a.write else [])))
-        before = snapshot(root, snap) if a.write else fingerprint(root)
-        secrets = sorted(r for r in before if is_secret(r))
-        if secrets:
-            print(f"WARNING: secret files in {root} (worker can read them): {', '.join(secrets)}", flush=True)
-
-        values = secret_values(root, secrets)
-
-        prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
-        cmd, stdin = command(a, prompt, root, rundir)
-        t0, timed_out = time.time(), False
-        p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                             errors="replace", creationflags=NO_WINDOW)
-        try:
-            out, err = p.communicate(stdin, timeout=a.timeout * 60)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            if os.name == "nt":
-                sh(["taskkill", "/T", "/F", "/PID", str(p.pid)])
-            p.kill()
-            out, err = p.communicate()
-        values |= secret_values(root, [r for r, _ in walk(root) if is_secret(r)])
-        out, err = redact(out, values), redact(err, values)
-        with open(os.path.join(rundir, "log.txt"), "w", encoding="utf-8") as fh:
-            fh.write(out + "\n--- stderr ---\n" + err)
-
-        session, text, tokens, warn = parse(a, out, rundir)
-        text = redact(text, values)
-        result = os.path.join(rundir, "result.md")
-        if values and os.path.exists(result):
-            with open(result, encoding="utf-8", errors="replace") as fh:
-                clean = redact(fh.read(), values)
-            with open(result, "w", encoding="utf-8") as fh:
-                fh.write(clean)
-        after = fingerprint(root)
-        patch = os.path.join(rundir, "changes.patch")
-        changes = compare(root, snap, before, after, patch) if a.write else \
-            [("CHANGED IN READ-ONLY RUN", r, "") for r in sorted(set(before) | set(after)) if before.get(r) != after.get(r)]
-        build_changed = [r for _, r, _ in changes if is_build_config(r)]
-        if build_changed:
-            warn.append(f"build config changed: {', '.join(build_changed)}")
-        with open(os.path.join(rundir, "meta.json"), "w", encoding="utf-8") as fh:
-            json.dump({"dir": root, "write": a.write, "session": session, "agent": a.agent,
-                       "model": a.model, "effort": a.effort, "allow": a.allow, "verify": a.verify,
-                       "before": {r: before.get(r) for _, r, _ in changes},
-                       "after": {r: after.get(r) for _, r, _ in changes}}, fh)
-        ok = p.returncode == 0 and bool(text) and not timed_out
-        print(f"{'DONE' if ok else 'TIMED OUT' if timed_out else 'FAILED (exit %s)' % p.returncode}"
-              f" {run_id} | {a.model} {a.effort or ''} | {time.time() - t0:.0f}s")
-        for kind, rel, note in changes[:30]:
-            print(f"  {kind} {rel}{note}")
-        if len(changes) > 30:
-            print(f"  ... and {len(changes) - 30} more files")
-        if a.write and not changes:
-            print("WARNING: no file changed")
-        for w in warn:
-            print("WARNING: " + w)
-        for c in a.verify if ok else []:
+        while True:
+            attempt += 1
+            before, after, snap = None, None, ""
             try:
-                v = subprocess.run(c, shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                                   errors="replace", stdin=subprocess.DEVNULL, timeout=600, creationflags=NO_WINDOW)
-                code, tail = v.returncode, (v.stdout + v.stderr).strip()
-            except subprocess.TimeoutExpired:
-                code, tail = "timeout", ""
-            ok = ok and code == 0
-            print(f"CHECK {'PASS' if code == 0 else f'FAIL ({code})'}: {c}")
-            if code != 0:
-                print(redact(tail, values)[-1500:])
-        print("REPORT (a claim, not proof): " + text[:a.max_chars]
-              + (" [cut, rest in result.md]" if len(text) > a.max_chars else ""))
-        if not text and err.strip():
-            print("STDERR: " + err.strip()[-600:])
-        if a.write and changes:
-            with open(patch, encoding="utf-8") as fh:
-                diff = fh.read()
-            if diff.count("\n") <= a.diff:
-                print("DIFF:\n" + diff)
-            else:
-                print(f"DIFF: {diff.count(chr(10))} lines, in {patch}")
-                bdiff = "".join("".join(d) for r in build_changed
-                                if not is_secret(r) and not (before.get(r, "") + after.get(r, "")).count("stat:")
-                                for d in [file_diff(root, snap, r)] if d)
-                if bdiff:
-                    print("BUILD CONFIG DIFF:\n" + bdiff)
-        return 0 if ok else 1
+                base_id = time.strftime("%Y%m%d-%H%M%S") + f"-{a.agent}-{os.getpid()}"
+                run_id, n = base_id, 1
+                while os.path.exists(os.path.join(RUNS, run_id)):
+                    n += 1
+                    run_id = f"{base_id}-{n}"
+                rundir = os.path.join(RUNS, run_id)
+                snap = os.path.join(rundir, "before")
+                os.makedirs(snap)
+                with open(os.path.join(rundir, "brief.md"), "w", encoding="utf-8") as fh:
+                    fh.write(brief)
+                before = snapshot(root, snap) if a.write else fingerprint(root)
+                secrets = sorted(r for r in before if is_secret(r))
+                if secrets and attempt == 1:
+                    print(f"WARNING: secret files in {root} (worker can read them): {', '.join(secrets)}", flush=True)
+
+                values = secret_values(root, secrets)
+
+                prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
+                cmd, stdin = command(a, prompt, root, rundir)
+                t0, timed_out = time.time(), False
+                p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                     errors="replace", creationflags=NO_WINDOW)
+                try:
+                    out, err = p.communicate(stdin, timeout=a.timeout * 60)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    if os.name == "nt":
+                        sh(["taskkill", "/T", "/F", "/PID", str(p.pid)])
+                    p.kill()
+                    out, err = p.communicate()
+                values |= secret_values(root, [r for r, _ in walk(root) if is_secret(r)])
+                out, err = redact(out, values), redact(err, values)
+                with open(os.path.join(rundir, "log.txt"), "w", encoding="utf-8") as fh:
+                    fh.write(out + "\n--- stderr ---\n" + err)
+
+                session, text, tokens, warn = parse(a, out, rundir)
+                text = redact(text, values)
+                result = os.path.join(rundir, "result.md")
+                if values and os.path.exists(result):
+                    with open(result, encoding="utf-8", errors="replace") as fh:
+                        clean = redact(fh.read(), values)
+                    with open(result, "w", encoding="utf-8") as fh:
+                        fh.write(clean)
+                after = fingerprint(root)
+                patch = os.path.join(rundir, "changes.patch")
+                changes = compare(root, snap, before, after, patch) if a.write else \
+                    [("CHANGED IN READ-ONLY RUN", r, "") for r in sorted(set(before) | set(after)) if before.get(r) != after.get(r)]
+                build_changed = [r for _, r, _ in changes if is_build_config(r)]
+                if build_changed:
+                    warn.append(f"build config changed: {', '.join(build_changed)}")
+                with open(os.path.join(rundir, "meta.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"dir": root, "write": a.write, "session": session, "agent": a.agent,
+                               "model": a.model, "effort": a.effort, "allow": a.allow, "verify": a.verify,
+                               "before": {r: before.get(r) for _, r, _ in changes},
+                               "after": {r: after.get(r) for _, r, _ in changes}}, fh)
+                reason = fallback_reason(a, p.returncode, timed_out, out, err, text, warn, changes) if from_level else None
+                if reason:
+                    tried.add(a.model)
+                    failed_model = a.model
+                    try:
+                        next_agent, next_model, next_effort = pick(a.level, a.skip, a.main, agent=only_agent, tried=tried)
+                    except SystemExit:  # say why the last one failed, not only that nobody is left
+                        print(f"FAILED {run_id}: {failed_model}: {reason}")
+                        raise
+                    print(f"FALLBACK: {failed_model}: {reason} -> {next_model}", flush=True)
+                    a.agent, a.model, a.effort = next_agent, next_model, user_effort or next_effort
+                    continue
+
+                ok = p.returncode == 0 and bool(text) and not timed_out and not is_json_error(a.agent, out)
+                print(f"{'DONE' if ok else 'TIMED OUT' if timed_out else 'FAILED (exit %s)' % p.returncode}"
+                      f" {run_id} | {a.model} {a.effort or ''} | {time.time() - t0:.0f}s")
+                for kind, rel, note in changes[:30]:
+                    print(f"  {kind} {rel}{note}")
+                if len(changes) > 30:
+                    print(f"  ... and {len(changes) - 30} more files")
+                if a.write and not changes:
+                    print("WARNING: no file changed")
+                for w in warn:
+                    print("WARNING: " + w)
+                for c in a.verify if ok else []:
+                    try:
+                        v = subprocess.run(c, shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8",
+                                           errors="replace", stdin=subprocess.DEVNULL, timeout=600, creationflags=NO_WINDOW)
+                        code, tail = v.returncode, (v.stdout + v.stderr).strip()
+                    except subprocess.TimeoutExpired:
+                        code, tail = "timeout", ""
+                    ok = ok and code == 0
+                    print(f"CHECK {'PASS' if code == 0 else f'FAIL ({code})'}: {c}")
+                    if code != 0:
+                        print(redact(tail, values)[-1500:])
+                print("REPORT (a claim, not proof): " + text[:a.max_chars]
+                      + (" [cut, rest in result.md]" if len(text) > a.max_chars else ""))
+                if not text and err.strip():
+                    print("STDERR: " + err.strip()[-600:])
+                if a.write and changes:
+                    with open(patch, encoding="utf-8") as fh:
+                        diff = fh.read()
+                    if diff.count("\n") <= a.diff:
+                        print("DIFF:\n" + diff)
+                    else:
+                        print(f"DIFF: {diff.count(chr(10))} lines, in {patch}")
+                        bdiff = "".join("".join(d) for r in build_changed
+                                        if not is_secret(r) and not (before.get(r, "") + after.get(r, "")).count("stat:")
+                                        for d in [file_diff(root, snap, r)] if d)
+                        if bdiff:
+                            print("BUILD CONFIG DIFF:\n" + bdiff)
+                return 0 if ok else 1
+            finally:
+                if a.write and before is not None:
+                    cleanup_secrets(root, snap, before, after)
     finally:
-        if a.write and before is not None:
-            cleanup_secrets(root, snap, before, after)
         if lock:
             lock.close()
 
