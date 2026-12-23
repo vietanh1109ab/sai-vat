@@ -500,8 +500,8 @@ def load_config(path=ACCOUNTS_FILE):
     if isinstance(data, dict):
         attach = data.get("attach", "both")
         data = data.get("accounts")
-    if attach not in ("both", "claude", "chatgpt"):
-        raise ValueError("attach cần là both, claude hoặc chatgpt")
+    if attach not in ("both", "claude", "chatgpt", "agy"):
+        raise ValueError("attach cần là both, claude, chatgpt hoặc agy")
     if not isinstance(data, list):
         raise ValueError("accounts phải là một danh sách")
     out = []

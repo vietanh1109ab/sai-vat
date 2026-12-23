@@ -1,10 +1,13 @@
 """Offline tests for usage, first run and the Windows mascot."""
-import importlib.machinery, importlib.util, json, os, tempfile, unittest
+import importlib.machinery, importlib.util, json, os, queue, sys, tempfile, threading, time, unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import agy_anchor
 _loader = importlib.machinery.SourceFileLoader("quota", os.path.join(HERE, "quota.pyw"))
 _spec = importlib.util.spec_from_loader("quota", _loader)
 q = importlib.util.module_from_spec(_spec)
@@ -264,12 +267,145 @@ class Files(unittest.TestCase):
         self.assertEqual(q.load_config(self.path), (mode, accs))
 
     def test_attach(self):
-        for mode in ("claude", "chatgpt"):
+        for mode in ("claude", "chatgpt", "agy"):
             self.path.write_text(json.dumps({"attach": mode, "accounts": []}), encoding="utf-8")
             self.assertEqual(q.load_config(self.path), (mode, []))
         self.path.write_text('{"attach":"other","accounts":[]}', encoding="utf-8")
         with self.assertRaises(ValueError):
             q.load_config(self.path)
+
+
+class _FakePipe:
+    def __init__(self, on_write=None):
+        self._q = queue.Queue()
+        self._on_write = on_write
+        self.closed = False
+
+    def write(self, data):
+        if self.closed:
+            raise OSError("closed")
+        if self._on_write:
+            self._on_write(data)
+
+    def flush(self):
+        if self.closed:
+            raise OSError("closed")
+
+    def push(self, line):
+        self._q.put(line)
+
+    def readline(self):
+        return self._q.get()
+
+    def close(self):
+        self.closed = True
+        self._q.put("")
+
+
+class _FakeHelper:
+    def __init__(self, replies, gate=None):
+        self.replies = list(replies)
+        self.queries = []
+        self.terminated = False
+        self.stdout = _FakePipe()
+        self._gate = gate
+        self.stdin = _FakePipe(self._handle)
+
+    def _handle(self, data):
+        self.queries.append(data.strip())
+        if self._gate is not None:
+            self._gate.wait(2.0)
+        reply = self.replies.pop(0) if self.replies else ""
+        self.stdout.push(reply)
+        if reply == "":
+            self.terminated = True
+
+    def poll(self):
+        return 1 if self.terminated or self.stdin.closed else None
+
+    def terminate(self):
+        self.terminated = True
+        self.stdout.push("")
+
+
+class AgyAnchorTests(unittest.TestCase):
+    def _wait_until(self, pred, timeout=1.5):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return pred()
+
+    def test_nonblocking_lookup_and_clear(self):
+        gate = threading.Event()
+        helper = _FakeHelper(["300 650 176 29\n", "none\n"], gate=gate)
+        tracker = agy_anchor.AgyAnchor(
+            client_origin=lambda h: (100, 50),
+            spawn=lambda: helper,
+            poll_interval=0.02,
+        )
+        self.addCleanup(tracker.close)
+        self.assertIsNone(tracker.get(100))
+        gate.set()
+        self.assertTrue(self._wait_until(lambda: tracker.get(100) == (200, 600, 176, 29)))
+        self.assertTrue(self._wait_until(lambda: len(helper.queries) >= 2 and tracker.get(100) is None))
+        self.assertIsNone(tracker.get(None))
+
+    def test_switch_hwnd_does_not_leak_old_rect(self):
+        gate = threading.Event()
+        helper = _FakeHelper(["300 650 176 29\n", "400 700 180 30\n"])
+        tracker = agy_anchor.AgyAnchor(
+            client_origin=lambda h: (100, 50),
+            spawn=lambda: helper,
+            poll_interval=0.05,
+        )
+        self.addCleanup(tracker.close)
+        self.assertIsNone(tracker.get(100))
+        self.assertTrue(self._wait_until(lambda: tracker.get(100) == (200, 600, 176, 29)))
+        helper._gate = gate
+        self.assertIsNone(tracker.get(200))
+        gate.set()
+        self.assertTrue(self._wait_until(lambda: tracker.get(200) == (300, 650, 180, 30)))
+
+    def test_dead_helper_respects_restart_cooldown(self):
+        now = [100.0]
+        spawns = []
+
+        def spawn():
+            h = _FakeHelper([""] if not spawns else ["250 550 176 29\n"])
+            spawns.append(h)
+            return h
+
+        tracker = agy_anchor.AgyAnchor(
+            client_origin=lambda h: (50, 50),
+            spawn=spawn,
+            poll_interval=0.02,
+            restart_cooldown=15.0,
+            clock=lambda: now[0],
+        )
+        self.addCleanup(tracker.close)
+        self.assertIsNone(tracker.get(100))
+        self.assertTrue(self._wait_until(lambda: len(spawns) == 1 and len(spawns[0].queries) == 1))
+        time.sleep(0.08)
+        self.assertEqual(len(spawns), 1)
+        self.assertIsNone(tracker.get(100))
+        now[0] += 16.0
+        self.assertTrue(self._wait_until(lambda: tracker.get(100) == (200, 500, 176, 29)))
+        self.assertEqual(len(spawns), 2)
+
+    def test_close_stops_helper(self):
+        helper = _FakeHelper(["300 650 176 29\n"])
+        tracker = agy_anchor.AgyAnchor(
+            client_origin=lambda h: (100, 50),
+            spawn=lambda: helper,
+            poll_interval=0.5,
+        )
+        self.assertIsNone(tracker.get(100))
+        self.assertTrue(self._wait_until(lambda: tracker.get(100) == (200, 600, 176, 29)))
+        tracker.close()
+        self.assertTrue(helper.stdin.closed)
+        self.assertIsNone(tracker.get(100))
 
 
 @unittest.skipUnless(os.name == "nt", "Windows only")
@@ -291,7 +427,7 @@ class Windows(unittest.TestCase):
                     break
 
         def window_class(h, name, length):
-            name.value = "Chrome_WidgetWin_1"
+            name.value = "Other" if h == 13 else "Chrome_WidgetWin_1"
 
         def cloak(h, attr, ptr, size):
             ptr._obj.value = int(h == 8)
@@ -308,7 +444,8 @@ class Windows(unittest.TestCase):
         dwm.DwmGetWindowAttribute.side_effect = cloak
         fake = patch.multiple(p, u32=api, dwm=dwm,
                               client=lambda h: (0, 0, 100, 100) if h == 7 else (0, 0, 900, 700),
-                              process_name=lambda h: {1: "claude.exe", 11: "other.exe"}.get(h, "chatgpt.exe"))
+                              process_name=lambda h: {1: "claude.exe", 11: "other.exe",
+                                                      12: "antigravity.exe", 13: "antigravity.exe"}.get(h, "chatgpt.exe"))
         fake.start()
         self.addCleanup(fake.stop)
 
@@ -318,6 +455,78 @@ class Windows(unittest.TestCase):
         self.assertEqual(self.p.find_target(1, "chatgpt"), (2, "chatgpt"))
         self.assertEqual(self.p.find_target(2, "claude"), (1, "claude"))
         self.assertEqual(self.p.find_target(11, "both"), (1, "claude"))
+
+    def test_agy_target_and_class(self):
+        self.assertEqual(self.p.find_target(12, "both"), (12, "agy"))
+        self.assertEqual(self.p.find_target(12, "agy"), (12, "agy"))
+        self.assertEqual(self.p.find_target(12, "claude"), (1, "claude"))
+        self.assertEqual(self.p.find_target(12, "chatgpt"), (2, "chatgpt"))
+        self.assertEqual(self.p.find_target(13, "agy"), (None, None))
+        self.order = [12]
+        self.assertEqual(self.p.find_target(11, "both"), (12, "agy"))
+        self.assertEqual(self.p.find_target(11, "agy"), (12, "agy"))
+
+    def test_agy_position_hide_and_drag(self):
+        p = self.p
+        ui = p.Mini.__new__(p.Mini)
+        ui.attach, ui.settings, ui.n = "both", {}, round
+        ui.last_fg = ui.target = ui.app = ui.anchor = ui.btn = ui.drag = ui.hover = None
+        ui.mouse = ui.open = ui.was_front = ui.over_pet = False
+        ui.next_scan = 0
+        ui.root, ui.pet, ui.pop = Mock(), Mock(), Mock()
+        ui.root.winfo_pointerxy.return_value = (0, 0)
+        ui.pet.h, ui.pop.h = 1001, 1002
+        ui.pet.holds.return_value = False
+        ui.paint, ui._pet_over = Mock(), Mock()
+        ui.agy = Mock()
+        self.api.GetAsyncKeyState.return_value = 0
+
+        # No button found (e.g. settings page or helper not ready) => hidden
+        self.api.GetForegroundWindow.return_value = 12
+        ui.agy.get.return_value = None
+        ui.open = True
+        ui._follow()
+        self.assertFalse(ui.open)
+        ui.pet.hide.assert_called_once()
+        ui.pop.hide.assert_called_once()
+        ui.paint.assert_not_called()
+
+        # Button found => right of model selector, vertically centred
+        ui.agy.get.return_value = (200, 600, 176, 29)
+        ui._follow()
+        self.assertEqual(ui._pet_xy(), (382, 602))
+        self.assertEqual(ui.paint.call_count, 1)
+
+        # Drag stores offset relative to the button under settings["agy"]
+        p.CLICKS.clear()
+        p.CLICKS.append((ui.pet.h, "down"))
+        ui.root.winfo_pointerxy.return_value = (380, 610)
+        self.api.GetAsyncKeyState.return_value = -32768
+        ui._clicks()
+        ui.root.winfo_pointerxy.return_value = (395, 604)
+        ui._clicks()
+        self.assertEqual(ui.off, [21, -6])
+        self.assertEqual(ui._pet_xy(), (397, 596))
+        self.api.GetAsyncKeyState.return_value = 0
+        with patch.object(p.q, "save_settings") as save:
+            ui._clicks()
+        self.assertEqual(ui.settings["agy"], [21, -6])
+        save.assert_called_once_with(ui.settings)
+
+        # Button disappears again => hidden
+        ui.open = True
+        ui.agy.get.return_value = None
+        ui._follow()
+        self.assertFalse(ui.open)
+        self.assertEqual(ui.pet.hide.call_count, 2)
+        self.assertEqual(ui.pop.hide.call_count, 2)
+
+        # Switching to Claude clears agy target and keeps Claude behaviour
+        self.api.GetForegroundWindow.return_value = 1
+        ui._follow()
+        ui.agy.get.assert_called_with(None)
+        self.assertEqual(ui.app, "claude")
+        self.assertEqual(ui._pet_xy(), (178, 667))
 
     def test_ignore_helpers(self):
         self.order = list(range(3, 12))

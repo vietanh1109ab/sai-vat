@@ -1,4 +1,4 @@
-"""Linh vật trên cửa sổ Claude hoặc ChatGPT. Bấm để xem hạn mức."""
+"""Linh vật trên cửa sổ Claude, ChatGPT hoặc Antigravity. Bấm để xem hạn mức."""
 import ctypes
 import importlib.machinery
 import importlib.util
@@ -11,6 +11,9 @@ from ctypes import wintypes as w
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import agy_anchor
 _l = importlib.machinery.SourceFileLoader("quota", os.path.join(HERE, "quota.pyw"))
 q = importlib.util.module_from_spec(importlib.util.spec_from_loader("quota", _l))
 sys.modules["quota"] = q
@@ -78,10 +81,10 @@ def window_app(h, attach):
     dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
     if cloaked.value:
         return None
-    app = {"claude.exe": "claude", "chatgpt.exe": "chatgpt"}.get(process_name(h))
+    app = {"claude.exe": "claude", "chatgpt.exe": "chatgpt", "antigravity.exe": "agy"}.get(process_name(h))
     if not app or attach not in ("both", app):
         return None
-    if app == "claude":
+    if app in ("claude", "agy"):
         name = ctypes.create_unicode_buffer(64)
         u32.GetClassNameW(h, name, 64)
         if name.value != "Chrome_WidgetWin_1":
@@ -215,7 +218,8 @@ class Mini(q.App):
         self.art = {k: Image.open(os.path.join(HERE, "icon", k + ".png")).convert("RGBA")
                     for k in ("gpt", "gemini", "claude", "crab", "crab-nham")}
         self.pet, self.pop = Layer(), Layer()
-        self.target = self.hover = self.drag = self.anchor = None
+        self.agy = agy_anchor.AgyAnchor()
+        self.target = self.hover = self.drag = self.anchor = self.btn = None
         self.open = self.over_pet = self.blink = self.mouse = False
         self.copied, self.card, self.was_front = 0, None, False
         self.app = self.last_fg = None
@@ -243,22 +247,39 @@ class Mini(q.App):
             self.last_fg, self.next_scan = fg, now + 0.25
             if (target, app) != (self.target, self.app):
                 self.target, self.app = target, app
-                self.anchor = self.drag = self.hover = None
+                self.anchor = self.btn = self.drag = self.hover = None
                 CLICKS.clear()
                 if app:
                     off = self.settings.get(app)
                     if not (isinstance(off, list) and len(off) == 2 and all(type(v) is int for v in off)):
-                        off = [self.n(178), self.n(33 if app == "claude" else 60)]
+                        off = [self.n(6), 0] if app == "agy" else [self.n(178), self.n(33 if app == "claude" else 60)]
                     self.off = off
+        agy = getattr(self, "agy", None)
         if not self.target:
+            if agy:
+                agy.get(None)
+            self.btn = None
             self.open = False
             self.pop.hide()
             self.pet.hide()
             return
+        if self.app == "agy":
+            btn = agy.get(self.target) if agy else None
+            if not btn:
+                self.btn = self.anchor = self.drag = self.hover = None
+                self.open = False
+                CLICKS.clear()
+                self.pop.hide()
+                self.pet.hide()
+                return
+        else:
+            if agy:
+                agy.get(None)
+            btn = None
         front = fg == self.target
         place = client(self.target)
-        if place != self.anchor:
-            self.anchor = place
+        if place != self.anchor or btn != getattr(self, "btn", None):
+            self.anchor, self.btn = place, btn
             self.paint()
         self._clicks()
         down = u32.GetAsyncKeyState(1) < 0
@@ -285,6 +306,11 @@ class Mini(q.App):
     def _pet_xy(self):
         x, y, cw, ch = self.anchor
         pw, ph = self.n(30), self.n(24)
+        if self.app == "agy":
+            bx, by, bw, bh = self.btn
+            rx = bx + bw + self.off[0]
+            ry = by + (bh - ph) // 2 + self.off[1]
+            return (x + max(0, min(cw - pw, rx)), y + max(0, min(ch - ph, ry)))
         return (x + max(0, min(cw - pw, self.off[0])), y + max(0, min(ch - ph, ch - self.off[1])))
 
     # ----- mascot -----
@@ -323,7 +349,14 @@ class Mini(q.App):
             if d[4] or abs(dx) + abs(dy) > 5:
                 d[4] = True
                 cw, ch = self.anchor[2:]
-                off = [max(0, min(cw - self.n(30), d[2] + dx)), max(self.n(24), min(ch, d[3] - dy))]
+                pw, ph = self.n(30), self.n(24)
+                if self.app == "agy" and self.btn:
+                    bx, by, bw, bh = self.btn
+                    base_x, base_y = bx + bw, by + (bh - ph) // 2
+                    off = [max(-base_x, min(cw - pw - base_x, d[2] + dx)),
+                           max(-base_y, min(ch - ph - base_y, d[3] + dy))]
+                else:
+                    off = [max(0, min(cw - pw, d[2] + dx)), max(ph, min(ch, d[3] - dy))]
                 if off != self.off:
                     self.off = off
                     self.paint()
@@ -364,7 +397,7 @@ class Mini(q.App):
         return c.resize((self.n(wide), self.n(wide * 5 / 8)), Image.BOX)
 
     def paint_pet(self):
-        if not self.anchor:
+        if not self.anchor or (self.app == "agy" and not getattr(self, "btn", None)):
             return
         n = self.n
         img = Image.new("RGBA", (n(30), n(24)), (255, 255, 255, 1))      # almost invisible, so it is easy to click
@@ -526,7 +559,7 @@ class Mini(q.App):
         ax, ay, aw, ah = self.anchor
         px, py = self._pet_xy()
         # the pill keeps its place when the detail card is wider than it
-        right = ax + (n(284) if px - ax < n(260) else aw - n(8))        # stay inside the sidebar when the mascot is there
+        right = ax + (n(284) if self.app != "agy" and px - ax < n(260) else aw - n(8))        # stay inside the sidebar when the mascot is there
         x = max(ax - pad + n(6), min(px + n(15) - pad - cw // 2, right - cw - pad))
         y = py - H + pad - n(5)
         if y < ay:
@@ -534,7 +567,7 @@ class Mini(q.App):
         self.pop.draw(img, x, y)
 
     def paint(self):
-        if self.anchor:
+        if self.anchor and (self.app != "agy" or getattr(self, "btn", None)):
             self.paint_pet()
             if self.open:
                 self.paint_pop()
@@ -582,13 +615,15 @@ class Mini(q.App):
         pass
 
     def _alert(self):
-        if self.target and self.target == u32.GetForegroundWindow():
+        if self.target and self.target == u32.GetForegroundWindow() and (self.app != "agy" or getattr(self, "btn", None)):
             self._toggle(True)
 
     def _moved(self, event):
         pass
 
     def close(self):
+        if getattr(self, "agy", None):
+            self.agy.close()
         if self.login:
             q.kill_tree(self.login.proc)
         self.root.destroy()
