@@ -8,7 +8,7 @@
 Exit 0 done, 1 worker or check failed, 3 nobody available.
 Logs, diff and snapshots go under delegate-runs in the main agent's home.
 """
-import argparse, difflib, glob, hashlib, json, os, re, shutil, subprocess, sys, threading, time
+import argparse, difflib, fnmatch, glob, hashlib, json, os, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 
 INSTALL_HOME = Path(__file__).resolve().parents[3]
@@ -17,8 +17,10 @@ if INSTALL_HOME.name not in (".codex", ".claude"):
     INSTALL_HOME = Path.home() / ".sai-vat"
 RUNS = str(INSTALL_HOME / "delegate-runs")
 KEEP_DAYS = 14
-SKIP_DIRS = {".git", "node_modules", ".next", ".nuxt", "dist", "build", "out", ".venv", "venv",
+SKIP_DIRS = {".git", "node_modules", ".next", ".nuxt", "dist", ".venv", "venv",
              "__pycache__", ".cache", ".turbo", ".vercel", "target", ".gradle", "coverage"}
+GITIGNORE_DIRS = ("build", "out")
+ENV_SAFE = {".env.example", ".env.sample", ".env.template"}
 MAX_COPY = 5_000_000          # bigger files are tracked but not copied
 MAX_FILES = 20_000
 # level -> (agent, model, effort, least % of quota that must be left), best first
@@ -122,11 +124,15 @@ def quota():
         lines.append("gpt: NO - " + ("not logged in" if codex else "codex not installed"))
     else:
         res = (codex_rpc(codex, "account/rateLimits/read") or {}).get("rateLimits") or {}
-        wins = [res[k] for k in ("primary", "secondary") if res.get(k)]
-        left["gpt"] = min([100 - w["usedPercent"] for w in wins], default=100)
-        for w in wins:
-            lines.append(f"gpt {(w.get('windowDurationMins') or 0) / 60:g}h: {100 - w['usedPercent']:g}% left")
-    return {k: v for k, v in left.items() if v > 0}, lines
+        wins = [res[k] for k in ("primary", "secondary") if isinstance(res.get(k), dict) and "usedPercent" in res[k]]
+        if wins:
+            left["gpt"] = min(100 - w["usedPercent"] for w in wins)
+            for w in wins:
+                lines.append(f"gpt {(w.get('windowDurationMins') or 0) / 60:g}h: {100 - w['usedPercent']:g}% left")
+        else:
+            left["gpt"] = None
+            lines.append("gpt: limit unknown")
+    return {k: v for k, v in left.items() if v is None or v > 0}, lines
 
 
 def check():
@@ -153,10 +159,17 @@ def pick(level, skip, main=MAIN):
     t.start()
     left, lines = quota()
     t.join()
+    fallback = None
     for agent, model, effort, need in candidates(level, main):
         key = "agy-claude" if agent == "agy" and model.startswith("claude") else agent
-        if agent != skip and (agent == 'gpt' or model in offered) and left.get(key, 0) >= need:
+        if agent == skip or (agent != "gpt" and model not in offered) or key not in left:
+            continue
+        if left[key] is None:
+            fallback = fallback or (agent, model, effort)
+        elif left[key] >= need:
             return agent, model, effort
+    if fallback:
+        return fallback
     print(f"NOBODY AVAILABLE for '{level}'. Ask the user before doing it yourself or using another level.\n"
           + "\n".join(lines))
     sys.exit(3)
@@ -176,10 +189,21 @@ def models():
 
 # ---------- knowing what a run changed ----------
 
+def gitignore_names(folder):
+    try:
+        with open(os.path.join(folder, ".gitignore"), encoding="utf-8", errors="replace") as fh:
+            entries = {l.strip() for l in fh if l.strip() and not l.lstrip().startswith("#")}
+    except OSError:
+        return set()
+    return {n for n in GITIGNORE_DIRS if entries & {n, n + "/", "/" + n, "/" + n + "/"}}
+
+
 def walk(root):
     n = 0
+    root_ign = gitignore_names(root)
     for base, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        skip = SKIP_DIRS | root_ign | (gitignore_names(base) if base != root else set())
+        dirs[:] = [d for d in dirs if d not in skip]
         for f in files:
             p = os.path.join(base, f)
             n += 1
@@ -190,15 +214,27 @@ def walk(root):
 
 def is_secret(rel):
     name = os.path.basename(rel).lower()
+    if name in ENV_SAFE:
+        return False
     return (name.startswith(".env") or name.endswith((".pem", ".key", ".pfx"))
-            or name in {"auth.json", "credentials.json", "token.json", "tokens.json"})
+            or (name.startswith("credentials") and name.endswith(".json"))
+            or name in {"auth.json", "token.json", "tokens.json"})
+
+
+def is_build_config(rel):
+    name = os.path.basename(rel).lower()
+    return (name in {"package.json", "makefile", "pyproject.toml", "setup.py", ".npmrc",
+                     "package-lock.json", "pnpm-lock.yaml", "npm-shrinkwrap.json", "bun.lockb", "go.sum"}
+            or name.endswith((".lock", ".lockfile", "-lock.json", "-lock.yaml", "-lock.yml", ".lock.json"))
+            or fnmatch.fnmatch(name, "*.config.*")
+            or fnmatch.fnmatch(name, "tsconfig*.json"))
 
 
 def fingerprint(root):
     out = {}
     for rel, p in walk(root):
         try:
-            if is_secret(rel) or os.path.getsize(p) > MAX_COPY:
+            if os.path.getsize(p) > MAX_COPY:
                 s = os.stat(p)
                 out[rel] = f"stat:{s.st_size}:{s.st_mtime_ns}"
             else:
@@ -212,7 +248,7 @@ def fingerprint(root):
 def snapshot(root, dest):
     before = fingerprint(root)
     for rel, h in before.items():
-        if h.startswith("stat:") or is_secret(rel):
+        if h.startswith("stat:"):
             continue
         to = os.path.join(dest, rel)
         os.makedirs(os.path.dirname(to), exist_ok=True)
@@ -223,6 +259,43 @@ def snapshot(root, dest):
     return before
 
 
+def secret_values(root, rels):
+    """Values found in secret files, to keep them out of the run's logs (best effort)."""
+    found = set()
+    for rel in rels:
+        for line in read_lines(os.path.join(root, rel)) or []:
+            m = re.match(r"""\s*(?:export\s+)?["']?[\w.-]+["']?\s*[=:]\s*(.+)""", line)
+            v = (m.group(1) if m else line).strip().rstrip(",").strip("\"'")
+            if len(v) >= 8:
+                found.add(v)
+    return found
+
+
+def redact(text, values):
+    for v in sorted(values, key=len, reverse=True):
+        text = text.replace(v, "[secret]").replace(json.dumps(v)[1:-1], "[secret]")
+    return text
+
+
+def cleanup_secrets(root, snap, before, after=None):
+    if after is None:
+        after = fingerprint(root)
+    for rel in before:
+        if is_secret(rel) and before.get(rel) == after.get(rel):
+            p = os.path.join(snap, rel)
+            try:
+                os.remove(p)
+            except OSError:
+                continue
+            d = os.path.dirname(p)
+            while d != snap:
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    break
+                d = os.path.dirname(d)
+
+
 def read_lines(path):
     try:
         with open(path, "rb") as fh:
@@ -230,6 +303,13 @@ def read_lines(path):
     except OSError:
         return []
     return None if b"\0" in data[:4000] else data.decode("utf-8", "replace").splitlines(True)
+
+
+def file_diff(root, snap, rel):
+    a, b = read_lines(os.path.join(snap, rel)), read_lines(os.path.join(root, rel))
+    if a is None or b is None:
+        return None
+    return [l if l.endswith("\n") else l + "\n" for l in difflib.unified_diff(a, b, "a/" + rel, "b/" + rel)]
 
 
 def compare(root, snap, before, after, patch_file):
@@ -242,10 +322,9 @@ def compare(root, snap, before, after, patch_file):
         if is_secret(rel):
             note = " (secret file, content not logged)"
         elif not (before.get(rel, "") + after.get(rel, "")).count("stat:"):
-            a, b = read_lines(os.path.join(snap, rel)), read_lines(os.path.join(root, rel))
-            if a is not None and b is not None:
-                d = list(difflib.unified_diff(a, b, "a/" + rel, "b/" + rel))
-                patch += [l if l.endswith("\n") else l + "\n" for l in d]
+            d = file_diff(root, snap, rel)
+            if d is not None:
+                patch += d
                 note = " +%d -%d" % (sum(l[0] == "+" for l in d[2:]), sum(l[0] == "-" for l in d[2:]))
         changes.append((kind, rel, note))
     with open(patch_file, "w", encoding="utf-8") as fh:
@@ -393,77 +472,105 @@ def run(a):
         sys.exit("ERROR: the brief is empty")
     prune()
     lock = lock_dir(root) if a.write else None
-    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{a.agent}-{os.getpid()}"
-    rundir = os.path.join(RUNS, run_id)
-    snap = os.path.join(rundir, "before")
-    os.makedirs(snap)
-    with open(os.path.join(rundir, "brief.md"), "w", encoding="utf-8") as fh:
-        fh.write(brief)
-    a.allow = list(dict.fromkeys(a.allow + (a.verify if a.write else [])))
-    before = snapshot(root, snap) if a.write else fingerprint(root)
-
-    prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
-    cmd, stdin = command(a, prompt, root, rundir)
-    t0, timed_out = time.time(), False
-    p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                         errors="replace", creationflags=NO_WINDOW)
+    before, after, snap = None, None, ""
     try:
-        out, err = p.communicate(stdin, timeout=a.timeout * 60)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        if os.name == "nt":
-            sh(["taskkill", "/T", "/F", "/PID", str(p.pid)])
-        p.kill()
-        out, err = p.communicate()
-    with open(os.path.join(rundir, "log.txt"), "w", encoding="utf-8") as fh:
-        fh.write(out + "\n--- stderr ---\n" + err)
+        run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{a.agent}-{os.getpid()}"
+        rundir = os.path.join(RUNS, run_id)
+        snap = os.path.join(rundir, "before")
+        os.makedirs(snap)
+        with open(os.path.join(rundir, "brief.md"), "w", encoding="utf-8") as fh:
+            fh.write(brief)
+        a.allow = list(dict.fromkeys(a.allow + (a.verify if a.write else [])))
+        before = snapshot(root, snap) if a.write else fingerprint(root)
+        secrets = sorted(r for r in before if is_secret(r))
+        if secrets:
+            print(f"WARNING: secret files in {root} (worker can read them): {', '.join(secrets)}", flush=True)
 
-    session, text, tokens, warn = parse(a, out, rundir)
-    after = fingerprint(root)
-    patch = os.path.join(rundir, "changes.patch")
-    changes = compare(root, snap, before, after, patch) if a.write else \
-        [("CHANGED IN READ-ONLY RUN", r, "") for r in sorted(set(before) | set(after)) if before.get(r) != after.get(r)]
-    with open(os.path.join(rundir, "meta.json"), "w", encoding="utf-8") as fh:
-        json.dump({"dir": root, "write": a.write, "session": session, "agent": a.agent,
-                   "model": a.model, "effort": a.effort, "allow": a.allow, "verify": a.verify,
-                   "before": {r: before.get(r) for _, r, _ in changes},
-                   "after": {r: after.get(r) for _, r, _ in changes}}, fh)
-    ok = p.returncode == 0 and bool(text) and not timed_out
-    print(f"{'DONE' if ok else 'TIMED OUT' if timed_out else 'FAILED (exit %s)' % p.returncode}"
-          f" {run_id} | {a.model} {a.effort or ''} | {time.time() - t0:.0f}s")
-    for kind, rel, note in changes[:30]:
-        print(f"  {kind} {rel}{note}")
-    if len(changes) > 30:
-        print(f"  ... and {len(changes) - 30} more files")
-    if a.write and not changes:
-        print("WARNING: no file changed")
-    for w in warn:
-        print("WARNING: " + w)
-    for c in a.verify if ok else []:
+        values = secret_values(root, secrets)
+
+        prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
+        cmd, stdin = command(a, prompt, root, rundir)
+        t0, timed_out = time.time(), False
+        p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                             errors="replace", creationflags=NO_WINDOW)
         try:
-            v = subprocess.run(c, shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", stdin=subprocess.DEVNULL, timeout=600, creationflags=NO_WINDOW)
-            code, tail = v.returncode, (v.stdout + v.stderr).strip()
+            out, err = p.communicate(stdin, timeout=a.timeout * 60)
         except subprocess.TimeoutExpired:
-            code, tail = "timeout", ""
-        ok = ok and code == 0
-        print(f"CHECK {'PASS' if code == 0 else f'FAIL ({code})'}: {c}")
-        if code != 0:
-            print(tail[-1500:])
-    del lock
-    print("REPORT (a claim, not proof): " + text[:a.max_chars]
-          + (" [cut, rest in result.md]" if len(text) > a.max_chars else ""))
-    if not text and err.strip():
-        print("STDERR: " + err.strip()[-600:])
-    if a.write and changes:
-        with open(patch, encoding="utf-8") as fh:
-            diff = fh.read()
-        if diff.count("\n") <= a.diff:
-            print("DIFF:\n" + diff)
-        else:
-            print(f"DIFF: {diff.count(chr(10))} lines, in {patch}")
-    return 0 if ok else 1
+            timed_out = True
+            if os.name == "nt":
+                sh(["taskkill", "/T", "/F", "/PID", str(p.pid)])
+            p.kill()
+            out, err = p.communicate()
+        values |= secret_values(root, [r for r, _ in walk(root) if is_secret(r)])
+        out, err = redact(out, values), redact(err, values)
+        with open(os.path.join(rundir, "log.txt"), "w", encoding="utf-8") as fh:
+            fh.write(out + "\n--- stderr ---\n" + err)
+
+        session, text, tokens, warn = parse(a, out, rundir)
+        text = redact(text, values)
+        result = os.path.join(rundir, "result.md")
+        if values and os.path.exists(result):
+            with open(result, encoding="utf-8", errors="replace") as fh:
+                clean = redact(fh.read(), values)
+            with open(result, "w", encoding="utf-8") as fh:
+                fh.write(clean)
+        after = fingerprint(root)
+        patch = os.path.join(rundir, "changes.patch")
+        changes = compare(root, snap, before, after, patch) if a.write else \
+            [("CHANGED IN READ-ONLY RUN", r, "") for r in sorted(set(before) | set(after)) if before.get(r) != after.get(r)]
+        build_changed = [r for _, r, _ in changes if is_build_config(r)]
+        if build_changed:
+            warn.append(f"build config changed: {', '.join(build_changed)}")
+        with open(os.path.join(rundir, "meta.json"), "w", encoding="utf-8") as fh:
+            json.dump({"dir": root, "write": a.write, "session": session, "agent": a.agent,
+                       "model": a.model, "effort": a.effort, "allow": a.allow, "verify": a.verify,
+                       "before": {r: before.get(r) for _, r, _ in changes},
+                       "after": {r: after.get(r) for _, r, _ in changes}}, fh)
+        ok = p.returncode == 0 and bool(text) and not timed_out
+        print(f"{'DONE' if ok else 'TIMED OUT' if timed_out else 'FAILED (exit %s)' % p.returncode}"
+              f" {run_id} | {a.model} {a.effort or ''} | {time.time() - t0:.0f}s")
+        for kind, rel, note in changes[:30]:
+            print(f"  {kind} {rel}{note}")
+        if len(changes) > 30:
+            print(f"  ... and {len(changes) - 30} more files")
+        if a.write and not changes:
+            print("WARNING: no file changed")
+        for w in warn:
+            print("WARNING: " + w)
+        for c in a.verify if ok else []:
+            try:
+                v = subprocess.run(c, shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", stdin=subprocess.DEVNULL, timeout=600, creationflags=NO_WINDOW)
+                code, tail = v.returncode, (v.stdout + v.stderr).strip()
+            except subprocess.TimeoutExpired:
+                code, tail = "timeout", ""
+            ok = ok and code == 0
+            print(f"CHECK {'PASS' if code == 0 else f'FAIL ({code})'}: {c}")
+            if code != 0:
+                print(redact(tail, values)[-1500:])
+        print("REPORT (a claim, not proof): " + text[:a.max_chars]
+              + (" [cut, rest in result.md]" if len(text) > a.max_chars else ""))
+        if not text and err.strip():
+            print("STDERR: " + err.strip()[-600:])
+        if a.write and changes:
+            with open(patch, encoding="utf-8") as fh:
+                diff = fh.read()
+            if diff.count("\n") <= a.diff:
+                print("DIFF:\n" + diff)
+            else:
+                print(f"DIFF: {diff.count(chr(10))} lines, in {patch}")
+                bdiff = "".join("".join(d) for r in build_changed
+                                if not is_secret(r) and not (before.get(r, "") + after.get(r, "")).count("stat:")
+                                for d in [file_diff(root, snap, r)] if d)
+                if bdiff:
+                    print("BUILD CONFIG DIFF:\n" + bdiff)
+        return 0 if ok else 1
+    finally:
+        if a.write and before is not None:
+            cleanup_secrets(root, snap, before, after)
+        if lock:
+            lock.close()
 
 
 def undo(a):
@@ -487,7 +594,7 @@ def undo(a):
             shutil.copy2(src, cur)
             print(f"restored {rel}")
         else:
-            print(f"SKIPPED {rel}: no copy was kept (secret or too big)")
+            print(f"SKIPPED {rel}: no copy was kept (too big)")
     return 0
 
 

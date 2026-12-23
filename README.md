@@ -32,7 +32,7 @@ Popup đọc cấu hình, vị trí cua và kết quả từ CLI. Mỗi 10 phút
 
 Mã trong kho không kết nối trực tiếp đến máy chủ nào và không tự gửi tệp đăng nhập đi đâu. CLI quyết định các máy chủ sẽ liên hệ. Chỉ xem mã ở đây thì không thể xác nhận danh sách tên miền hay lưu lượng khác của CLI.
 
-Khi giao việc, CLI gửi yêu cầu và nội dung cần xử lý cho nhà cung cấp AI. Skill lưu nhật ký, thay đổi và bản sao cục bộ cho tác vụ ghi trong `delegate-runs` bên dưới `~/.claude` hoặc `~/.codex`. Tránh giao thư mục chứa bí mật hoặc dữ liệu khách hàng.
+Khi giao việc, CLI gửi yêu cầu và nội dung cần xử lý cho nhà cung cấp AI. Skill lưu nhật ký, thay đổi và bản sao cục bộ cho tác vụ ghi trong `delegate-runs` bên dưới `~/.claude` hoặc `~/.codex`. Trước khi chạy, script cảnh báo nếu trong thư mục có tệp bí mật vì trợ lý có thể đọc chúng; bản sao tạm của tệp bí mật không đổi sẽ bị xóa khi kết thúc, còn bản cũ của tệp bí mật bị sửa hoặc xóa sẽ ở lại thư mục chạy đến đợt dọn sau 14 ngày. Tránh giao thư mục chứa bí mật hoặc dữ liệu khách hàng.
 
 ## Gỡ
 

@@ -35,10 +35,13 @@ The script also accepts a brief on stdin. It checks quota, picks a model, runs t
 2. **Exit 3 = nobody available:** ask the user whether you should do it yourself, and say who is out and how big the
    job is. Do nothing until they say yes. The yes covers that task only. Do not substitute other subagents.
 3. **Unclear request:** ask before briefing. Visual work: one small piece shown to the user before the rest.
-4. **Never delegate** secrets, customers' data, deploys, sending, payments or deletion.
+4. **Never delegate** secrets, customers' data, deploys, sending, payments or deletion. Before a run, the script warns
+   if secret files are in `--dir` (the worker can read them). Write runs temporarily copy secrets for `undo`; unchanged
+   copies are deleted when the run ends, secret values are masked in the run log (best effort), while a changed or deleted secret's old copy stays in the run folder until the
+   14-day prune.
 5. **Not done until you checked.** The report is only a claim. You need: `CHECK PASS`, only expected files changed, and
-   the diff read (all of it for auth, money, data or deletion; the key parts otherwise). UI: one small screenshot.
-   Research: open one or two cited lines. Distrust anything with a `WARNING`.
+   the diff read (all of it for auth, money, data, deletion or build config changes; the key parts otherwise). UI: one
+   small screenshot. Research: open one or two cited lines. Distrust anything with a `WARNING`.
 6. **Wrong result:** 1st time `--continue` with the exact error; 2nd time a higher level or the other vendor; 3rd time
    stop and ask the user. Do not quietly rewrite it yourself.
 
