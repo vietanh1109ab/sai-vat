@@ -1,14 +1,14 @@
 ---
 name: sai-vat
-description: Delegate a bounded task to a lower-cost agy or Codex worker from Claude Code or ChatGPT/Codex. Use for code or document changes, multi-file reading, search, research, or requests like "sai vặt", "giao việc", "agy", "gpt", "codex" and "tiết kiệm token".
+description: Delegate a bounded task to a lower-cost agy or Codex worker from Claude Code, ChatGPT/Codex or Antigravity. Use for code or document changes, multi-file reading, search, research, or requests like "sai vặt", "giao việc", "agy", "gpt", "codex" and "tiết kiệm token".
 ---
 
 # Sai vặt
 
-You remain the main agent. Choose the task, brief the worker, check its work and answer the user.
+The app you are in is the main agent. Choose the task, brief the worker, check its work and answer the user.
 Only delegate material the user allows you to share with the worker's provider.
 
-Resolve `scripts/delegate.py` relative to this SKILL.md. From either installation, run the script
+Resolve `scripts/delegate.py` relative to this SKILL.md. From any installation, run the script
 by absolute path and pass the actual workspace via `--dir`. For example, in PowerShell with
 `$skillDir` set to the directory containing this file and a UTF-8 brief outside the workspace,
 
@@ -19,8 +19,9 @@ python "$skillDir/scripts/delegate.py" run --level normal --dir "$PWD" --brief "
 Give the goal and why it matters, starting paths, constraints, user preferences and rejected options.
 The script also accepts a brief on stdin. It checks quota, picks a model, runs the worker and checks, then shows short diffs.
 
-- When ChatGPT/Codex leads, prefer agy because GPT workers share the main quota. The Codex installation
-  does this automatically. Use `--main codex` or `--main claude` if running from another location.
+- When Codex or Antigravity leads, prefer the other vendor to save main quota (Antigravity still uses cheap `agy` for
+  `easy`). Each installation detects its host automatically; from Antigravity pass `--main agy` (or `--main codex` /
+  `--main claude`) if running from another location.
 - `--level`: `easy` (find, summarise, boilerplate), `normal` (clear feature or fix), `hard` (unclear bug, many files,
   tricky logic), `design` (UI), `review` (second opinion; add `--skip <vendor that wrote it>`). Use the lowest that fits.
   A model named by the user or a memory wins over `--level` (no fallback): `--agent gpt --model <id> --effort high`.

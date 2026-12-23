@@ -1,15 +1,21 @@
 param(
     [switch]$Popup,
+    [switch]$NoPopup,
+    [switch]$Yes,
     [string]$HomeDir
 )
 $ErrorActionPreference = 'Stop'
+if ($Popup -and $NoPopup) { throw 'Cannot combine -Popup and -NoPopup.' }
 $isolated = $PSBoundParameters.ContainsKey('HomeDir')
 if (-not $isolated) { $HomeDir = $HOME }
 $HomeDir = (Get-Item -LiteralPath $HomeDir).FullName
 $receipt = Join-Path $HomeDir '.sai-vat-install.json'
-$state = [PSCustomObject]@{ claude = $null; codex = $null; popup = $null }
+$state = [PSCustomObject]@{ claude = $null; codex = $null; agy = $null; popup = $null }
 if (Test-Path -LiteralPath $receipt) {
-    $state = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
+    $loaded = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($k in 'claude', 'codex', 'agy', 'popup') {
+        if ($loaded.PSObject.Properties[$k]) { $state.$k = $loaded.$k }
+    }
 }
 
 function Save-SaiVatReceipt {
@@ -20,28 +26,50 @@ function Get-SaiVatHash($Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 }
 
-if ($Popup) {
+$wantPopup = !$NoPopup
+$installPopup = $false
+if ($wantPopup) {
     $scriptPath = Join-Path $PSScriptRoot 'popup\quota-popup.pyw'
     $startup = if ($isolated) { Join-Path $HomeDir 'Startup' } else { [Environment]::GetFolderPath('Startup') }
     $link = Join-Path $startup 'Sai Vat Quota.lnk'
-    if ((Test-Path -LiteralPath $link) -and (Get-SaiVatHash $link) -ne $state.popup.hash) {
-        throw "Existing shortcut left unchanged: $link"
+    $popupError = $null
+    if ((Test-Path -LiteralPath $link) -and (!$state.popup -or (Get-SaiVatHash $link) -ne $state.popup.hash)) {
+        $popupError = "Existing shortcut left unchanged: $link"
+    } else {
+        $pyCmd = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $python = if ($pyCmd) { $pyCmd.Source } else { $null }
+        $pythonw = $null
+        if ($python) {
+            $pythonw = & $python -B -c "import sys, tkinter, PIL, pathlib; assert sys.version_info >= (3,10); print(pathlib.Path(sys.executable).with_name('pythonw.exe'))" 2>$null
+        }
+        if (!$python -or $LASTEXITCODE -ne 0 -or !$pythonw -or !(Test-Path -LiteralPath $pythonw -PathType Leaf)) {
+            $popupError = 'Popup requires Python 3.10+, pythonw.exe, tkinter and Pillow.'
+        }
     }
-    $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
-    $pythonw = & $python -B -c "import sys, tkinter, PIL, pathlib; assert sys.version_info >= (3,10); print(pathlib.Path(sys.executable).with_name('pythonw.exe'))"
-    if ($LASTEXITCODE -ne 0 -or !$pythonw -or !(Test-Path -LiteralPath $pythonw -PathType Leaf)) {
-        throw 'Popup requires Python 3.10+, pythonw.exe, tkinter and Pillow.'
+    if ($popupError) {
+        if ($Popup) { throw $popupError }
+        Write-Warning "$popupError Skill installation will continue without popup."
+    } else {
+        $installPopup = $true
     }
 }
 
-foreach ($agent in 'claude', 'codex') {
-    $base = Join-Path $HomeDir ".$agent"
+$targets = @(
+    @{ name = 'claude'; cmd = 'claude'; parents = @(); base = (Join-Path $HomeDir '.claude') }
+    @{ name = 'codex';  cmd = 'codex';  parents = @(); base = (Join-Path $HomeDir '.codex') }
+    @{ name = 'agy';    cmd = 'agy';    parents = @((Join-Path $HomeDir '.gemini')); base = (Join-Path $HomeDir '.gemini\config') }
+)
+
+foreach ($t in $targets) {
+    $agent = $t.name
+    $base = $t.base
     $newBase = !(Test-Path -LiteralPath $base -PathType Container)
-    if ($newBase -and ($isolated -or !(Get-Command $agent -ErrorAction SilentlyContinue))) { continue }
+    if ($newBase -and ($isolated -or !(Get-Command $t.cmd -ErrorAction SilentlyContinue))) { continue }
+    $newRoot = ($t.parents.Count -gt 0) -and !(Test-Path -LiteralPath $t.parents[0] -PathType Container)
     $skills = Join-Path $base 'skills'
     $dest = Join-Path $skills 'sai-vat'
     $backup = Join-Path $base 'sai-vat.before-install'
-    foreach ($parent in $base, $skills) {
+    foreach ($parent in ($t.parents + @($base, $skills))) {
         if ((Test-Path -LiteralPath $parent) -and
             ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Expected a regular folder: $parent"
@@ -50,8 +78,10 @@ foreach ($agent in 'claude', 'codex') {
     $previous = $state.$agent
     $exists = Test-Path -LiteralPath $dest
     if ($exists) {
-        $answer = Read-Host "Replace $dest ? [y/N]"
-        if ($answer -notin 'y', 'yes') { continue }
+        if (!$Yes) {
+            $answer = Read-Host "Replace $dest ? [y/N]"
+            if ($answer -notin 'y', 'yes') { continue }
+        }
         $item = Get-Item -LiteralPath $dest -Force
         if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Expected a regular folder: $dest"
@@ -60,6 +90,7 @@ foreach ($agent in 'claude', 'codex') {
     if (!$previous) {
         if ($exists -and (Test-Path -LiteralPath $backup)) { throw "Backup already exists: $backup" }
         $entry = [PSCustomObject]@{
+            root = $newRoot
             base = $newBase
             skills = !(Test-Path -LiteralPath $skills)
             backup = $exists
@@ -91,8 +122,10 @@ foreach ($agent in 'claude', 'codex') {
     Write-Host "Installed $dest"
 }
 
-if (!$state.claude -and !$state.codex) { Write-Host 'No skill installed. Check your Claude Code or Codex setup.' }
-if ($Popup) {
+if (!$state.claude -and !$state.codex -and !$state.agy) {
+    Write-Host 'No skill installed. Check your Claude Code, Codex or Antigravity setup.'
+}
+if ($installPopup) {
     $newStartup = !(Test-Path -LiteralPath $startup)
     if ($newStartup) { [IO.Directory]::CreateDirectory($startup) | Out-Null }
     $shell = New-Object -ComObject WScript.Shell
@@ -104,7 +137,7 @@ if ($Popup) {
     $shortcut.Save()
     $state.popup = [PSCustomObject]@{
         hash = Get-SaiVatHash $link
-        startup = $newStartup -or $state.popup.startup
+        startup = [bool]($newStartup -or ($state.popup -and $state.popup.startup))
     }
     Save-SaiVatReceipt
     $start = New-Object System.Diagnostics.ProcessStartInfo

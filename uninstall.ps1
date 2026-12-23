@@ -5,7 +5,11 @@ if (!$isolated) { $HomeDir = $HOME }
 $HomeDir = (Get-Item -LiteralPath $HomeDir).FullName
 $receipt = Join-Path $HomeDir '.sai-vat-install.json'
 if (!(Test-Path -LiteralPath $receipt)) { Write-Host 'Nothing installed.'; return }
-$state = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
+$loaded = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
+$state = [PSCustomObject]@{ claude = $null; codex = $null; agy = $null; popup = $null }
+foreach ($k in 'claude', 'codex', 'agy', 'popup') {
+    if ($loaded.PSObject.Properties[$k]) { $state.$k = $loaded.$k }
+}
 
 function Test-SaiVatChanged($Path, $Hash) {
     if (!(Test-Path -LiteralPath $Path)) { return $false }
@@ -21,17 +25,24 @@ function Remove-SaiVatEmptyDirectory($Path) {
     }
 }
 
-foreach ($agent in 'claude', 'codex') {
+$targets = @(
+    @{ name = 'claude'; parents = @(); base = (Join-Path $HomeDir '.claude') }
+    @{ name = 'codex';  parents = @(); base = (Join-Path $HomeDir '.codex') }
+    @{ name = 'agy';    parents = @((Join-Path $HomeDir '.gemini')); base = (Join-Path $HomeDir '.gemini\config') }
+)
+
+foreach ($t in $targets) {
+    $agent = $t.name
     $entry = $state.$agent
     if (!$entry) { continue }
-    $base = Join-Path $HomeDir ".$agent"
+    $base = $t.base
     $skills = Join-Path $base 'skills'
     $dest = Join-Path $skills 'sai-vat'
     $backup = Join-Path $base 'sai-vat.before-install'
     $scripts = Join-Path $dest 'scripts'
     $doc = Join-Path $dest 'SKILL.md'
     $script = Join-Path $scripts 'delegate.py'
-    $linked = @($base, $skills, $dest, $scripts) | Where-Object {
+    $linked = @($t.parents + @($base, $skills, $dest, $scripts)) | Where-Object {
         (Test-Path -LiteralPath $_) -and ((Get-Item -LiteralPath $_ -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
     }
     if ($linked -or (Test-SaiVatChanged $doc $entry.doc) -or (Test-SaiVatChanged $script $entry.script)) {
@@ -56,6 +67,9 @@ foreach ($agent in 'claude', 'codex') {
     }
     if ($entry.skills) { Remove-SaiVatEmptyDirectory $skills }
     if ($entry.base) { Remove-SaiVatEmptyDirectory $base }
+    if ($entry.PSObject.Properties['root'] -and $entry.root -and $t.parents.Count -gt 0) {
+        Remove-SaiVatEmptyDirectory $t.parents[0]
+    }
     $state.$agent = $null
     Write-Host "Removed skill for $agent"
 }
@@ -72,7 +86,7 @@ if ($state.popup) {
         Write-Host 'Removed popup shortcut.'
     }
 }
-if ($state.claude -or $state.codex -or $state.popup) {
+if ($state.claude -or $state.codex -or $state.agy -or $state.popup) {
     $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding UTF8
 } else {
     Remove-Item -LiteralPath $receipt

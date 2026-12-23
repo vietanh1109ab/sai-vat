@@ -1,4 +1,4 @@
-"""Run agy or codex workers for Claude Code or ChatGPT/Codex.
+"""Run agy or codex workers for Claude Code, ChatGPT/Codex or Antigravity.
 
   delegate.py run --level easy|normal|hard|design|review --dir D [--write] [--verify CMD] < brief
         checks quota, picks the worker and model, runs it, runs the checks, shows the diff if short
@@ -11,10 +11,18 @@ Logs, diff and snapshots go under delegate-runs in the main agent's home.
 import argparse, difflib, fnmatch, glob, hashlib, json, os, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 
-INSTALL_HOME = Path(__file__).resolve().parents[3]
-MAIN = "codex" if INSTALL_HOME.name == ".codex" or os.getenv("CODEX_THREAD_ID") else "claude"
-if INSTALL_HOME.name not in (".codex", ".claude"):
-    INSTALL_HOME = Path.home() / ".sai-vat"
+def detect_install(path=__file__):
+    base = Path(path).resolve().parents[3]
+    if base.name == ".codex":
+        return "codex", base
+    if base.name == "config" and base.parent.name == ".gemini":
+        return "agy", base
+    if base.name == ".claude":
+        return ("codex" if os.getenv("CODEX_THREAD_ID") else "claude"), base
+    return ("codex" if os.getenv("CODEX_THREAD_ID") else "claude"), Path.home() / ".sai-vat"
+
+
+MAIN, INSTALL_HOME = detect_install()
 RUNS = str(INSTALL_HOME / "delegate-runs")
 KEEP_DAYS = 14
 SKIP_DIRS = {".git", "node_modules", ".next", ".nuxt", "dist", ".venv", "venv",
@@ -150,6 +158,10 @@ def candidates(level, main):
         if level == "design":
             choices = choices + [c for c in LEVELS["hard"] if c[0] == "agy"]
         return sorted(choices, key=lambda c: c[0] != "agy")
+    if main == "agy" and level != "easy":
+        if level == "design":
+            choices = choices + [c for c in LEVELS["hard"] if c[0] == "agy"]
+        return sorted(choices, key=lambda c: c[0] != "gpt")
     return choices
 
 
@@ -362,14 +374,14 @@ def prune():
 RULES_WRITE = """
 
 ---
-House rules: work only inside {dir}. Do only what the brief asks. Never open or print .env files, keys or
+House rules: you are a worker; do this task yourself and do not use sai-vat or delegate. Work only inside {dir}. Do only what the brief asks. Never open or print .env files, keys or
 credentials. Do not deploy, publish, push, send anything, or delete files the brief does not name. If something
 is unclear or blocks you, stop and say so instead of guessing. Finish with a short report of at most 6 lines:
 which checks you ran and their real result, what is left or uncertain. No code, no list of edits."""
 RULES_READ = """
 
 ---
-House rules: this is read-only, do not create or change any file. Never open or print .env files, keys or
+House rules: you are a worker; do this task yourself and do not use sai-vat or delegate. This is read-only, do not create or change any file. Never open or print .env files, keys or
 credentials. If you cannot find something, say so instead of guessing. Answer in at most 20 lines, conclusion
 first, and cite file:line for every claim about the code."""
 
@@ -482,6 +494,8 @@ def fallback_reason(a, code, timed_out, out, err, text, warn, changes):
 
 
 def run(a):
+    if os.environ.get("SAI_VAT_WORKER"):
+        sys.exit("ERROR: already inside a sai-vat worker (SAI_VAT_WORKER is set); do the task yourself instead of delegating")
     from_level, only_agent, user_effort = False, None, a.effort
     if a.cont:
         with open(os.path.join(RUNS, os.path.basename(a.cont), "meta.json"), encoding="utf-8") as fh:
@@ -539,7 +553,10 @@ def run(a):
                 prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
                 cmd, stdin = command(a, prompt, root, rundir)
                 t0, timed_out = time.time(), False
-                p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                worker_env = os.environ.copy()
+                worker_env["SAI_VAT_WORKER"] = "1"
+                p = subprocess.Popen(cmd, cwd=root, env=worker_env,
+                                     stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                                      errors="replace", creationflags=NO_WINDOW)
                 try:
@@ -668,7 +685,7 @@ if __name__ == "__main__":
     sub.add_parser("check")
     sub.add_parser("models")
     r = sub.add_parser("run")
-    r.add_argument("--main", choices=["claude", "codex"], default=MAIN, help="main agent for worker preference")
+    r.add_argument("--main", choices=["claude", "codex", "agy"], default=MAIN, help="main agent for worker preference")
     r.add_argument("--level", choices=list(LEVELS))
     r.add_argument("--skip", choices=["agy", "gpt"], help="with --level: do not use this vendor")
     r.add_argument("--continue", dest="cont", metavar="RUN_ID")

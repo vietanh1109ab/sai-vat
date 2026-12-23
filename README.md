@@ -1,6 +1,6 @@
 # Sai vặt
 
-**Skill** giúp Claude Code hoặc ChatGPT/Codex giao một phần việc cho trợ lý AI có chi phí thấp hơn. Trợ lý chính vẫn kiểm tra kết quả và trả lời bạn. Khi Codex làm chính, skill ưu tiên `agy` vì trợ lý GPT dùng chung hạn mức với Codex.
+**Skill** giúp ứng dụng bạn đang mở (Claude Code, ChatGPT/Codex hoặc Antigravity) làm trợ lý chính và giao một phần việc cho trợ lý AI có chi phí thấp hơn. Trợ lý chính vẫn kiểm tra kết quả và trả lời bạn. Khi Codex hoặc Antigravity làm chính, skill ưu tiên nhà cung cấp còn lại để giữ hạn mức chính (Antigravity vẫn dùng `agy` nhẹ cho việc `easy`).
 
 **Popup** là chú cua nhỏ bám theo cửa sổ Claude, ChatGPT hoặc Antigravity trên Windows. Bấm vào cua để xem hạn mức còn lại của từng tài khoản ChatGPT và Gemini trong Antigravity.
 
@@ -8,9 +8,9 @@
 
 1. Chuẩn bị Windows, Python 3.10+ có lệnh `python` và ít nhất một CLI đã đăng nhập (`codex` hoặc `agy`). Để dùng popup, cần thêm ứng dụng Claude, ChatGPT hoặc Antigravity trên máy, Tkinter và Pillow (`python -m pip install Pillow` nếu thiếu).
 2. Tải ZIP, giải nén vào thư mục bạn có quyền ghi và muốn giữ lâu dài. Mở PowerShell tại đó.
-3. Chạy `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Popup`. Bỏ `-Popup` nếu chỉ cần skill. Mở lại Claude Code hoặc Codex để nhận skill.
+3. Chạy `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`. Thêm `-NoPopup` nếu chỉ cần skill, hoặc `-Yes` để ghi đè thư mục skill cũ không cần hỏi. Mở lại Claude Code, Codex hoặc Antigravity để nhận skill.
 
-Trình cài hỏi trước khi thay thư mục skill trong `~/.claude/skills` hoặc `~/.codex/skills`. Tùy chọn `-Popup` mở cua ngay và tạo lối tắt trong Startup để chạy khi bạn đăng nhập Windows. Trình cài không cần quyền quản trị và không tải thêm gì.
+Trình cài đặt skill cho `~/.claude/skills`, `~/.codex/skills` và `~/.gemini/config/skills` (hỏi trước khi thay trừ khi có `-Yes`), đồng thời mở cua ngay và tạo một lối tắt chung trong Startup cho cả ba ứng dụng. Nếu thiếu điều kiện chạy popup và bạn không truyền `-Popup`, trình cài chỉ cảnh báo và vẫn cài skill. Trình cài không cần quyền quản trị và không tải thêm gì.
 
 ## Dùng thử
 
@@ -38,7 +38,7 @@ Popup đọc cấu hình, vị trí cua và kết quả từ CLI. Mỗi 10 phút
 
 Mã trong kho không kết nối trực tiếp đến máy chủ nào và không tự gửi tệp đăng nhập đi đâu. CLI quyết định các máy chủ sẽ liên hệ. Chỉ xem mã ở đây thì không thể xác nhận danh sách tên miền hay lưu lượng khác của CLI.
 
-Khi giao việc, CLI gửi yêu cầu và nội dung cần xử lý cho nhà cung cấp AI. Skill lưu nhật ký, thay đổi và bản sao cục bộ cho tác vụ ghi trong `delegate-runs` bên dưới `~/.claude` hoặc `~/.codex`. Trước khi chạy, script cảnh báo nếu trong thư mục có tệp bí mật vì trợ lý có thể đọc chúng; bản sao tạm của tệp bí mật không đổi sẽ bị xóa khi kết thúc, còn bản cũ của tệp bí mật bị sửa hoặc xóa sẽ ở lại thư mục chạy đến đợt dọn sau 14 ngày. Tránh giao thư mục chứa bí mật hoặc dữ liệu khách hàng.
+Khi giao việc, CLI gửi yêu cầu và nội dung cần xử lý cho nhà cung cấp AI. Skill lưu nhật ký, thay đổi và bản sao cục bộ cho tác vụ ghi trong `delegate-runs` bên dưới `~/.claude`, `~/.codex` hoặc `~/.gemini/config`. Trước khi chạy, script cảnh báo nếu trong thư mục có tệp bí mật vì trợ lý có thể đọc chúng; bản sao tạm của tệp bí mật không đổi sẽ bị xóa khi kết thúc, còn bản cũ của tệp bí mật bị sửa hoặc xóa sẽ ở lại thư mục chạy đến đợt dọn sau 14 ngày. Tránh giao thư mục chứa bí mật hoặc dữ liệu khách hàng.
 
 ## Gỡ
 
@@ -46,6 +46,6 @@ Chạy `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1` t�
 
 ## English summary
 
-Delegate tasks from Claude Code or ChatGPT/Codex to an `agy` or Codex worker. The optional Windows mascot shows remaining usage on Claude, ChatGPT and Antigravity windows. Run `install.ps1` with `-Popup` for both features, or `uninstall.ps1` to remove them.
+Delegate tasks from Claude Code, ChatGPT/Codex or Antigravity to a lower-cost `agy` or Codex worker. Run `install.ps1` to install the skill for all three apps and the Windows quota mascot with Startup auto-start (`-NoPopup` to skip the popup, `-Yes` to replace existing skills without prompting), or `uninstall.ps1` to remove them.
 
 Not affiliated with OpenAI, Anthropic or Google.

@@ -488,5 +488,100 @@ class TestRealRejectionMessage(unittest.TestCase):
         self.assertIsNone(delegate.fallback_reason(a, 1, False, out, "", text, [], [("edit", "a.py", "")]))
 
 
+class TestAgyMainAndNoRecursion(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.runs = self.base / "runs"
+        self.runs.mkdir()
+        self.work = self.base / "work"
+        self.work.mkdir()
+        self.brief = self.base / "brief.md"
+        self.brief.write_text("do the task", encoding="utf-8")
+        p = mock.patch.object(delegate, "RUNS", str(self.runs))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_detect_install_paths(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CODEX_THREAD_ID", None)
+            main, home = delegate.detect_install(self.base / ".claude" / "skills" / "sai-vat" / "scripts" / "delegate.py")
+            self.assertEqual((main, home), ("claude", (self.base / ".claude").resolve()))
+
+            main, home = delegate.detect_install(self.base / ".codex" / "skills" / "sai-vat" / "scripts" / "delegate.py")
+            self.assertEqual((main, home), ("codex", (self.base / ".codex").resolve()))
+
+            main, home = delegate.detect_install(self.base / ".gemini" / "config" / "skills" / "sai-vat" / "scripts" / "delegate.py")
+            self.assertEqual((main, home), ("agy", (self.base / ".gemini" / "config").resolve()))
+
+            main, home = delegate.detect_install(self.base / "repo" / "skill" / "sai-vat" / "scripts" / "delegate.py")
+            self.assertEqual((main, home), ("claude", Path.home() / ".sai-vat"))
+
+        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "t1"}):
+            main, home = delegate.detect_install(self.base / ".gemini" / "config" / "skills" / "sai-vat" / "scripts" / "delegate.py")
+            self.assertEqual((main, home), ("agy", (self.base / ".gemini" / "config").resolve()))
+
+    def test_candidates_and_pick_for_agy_main(self):
+        # easy keeps cheap agy model first
+        self.assertEqual(delegate.candidates("easy", "agy")[0][:2], ("agy", "gemini-4-hydrogen-medium"))
+        # normal, hard, design, review put gpt first, with agy models still present
+        for level in ("normal", "hard", "design", "review"):
+            cands = delegate.candidates(level, "agy")
+            self.assertEqual(cands[0][0], "gpt", level)
+            self.assertTrue(any(c[0] == "agy" for c in cands), level)
+
+        # When gpt is out, agy models remain usable for all levels
+        offered = ["gemini-4-hydrogen-medium", "gemini-4-neon-medium", "gemini-4-carbon-high", "claude-opus-5-5-high"]
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "sh", return_value=(0, "\n".join(f"{m}\tdesc" for m in offered))), \
+             mock.patch.object(delegate, "quota", return_value=({"agy": 80, "agy-claude": 80}, ["agy: 80%"])):
+            for level in ("easy", "normal", "hard", "design", "review"):
+                agent, _, _ = delegate.pick(level, main="agy")
+                self.assertEqual(agent, "agy", level)
+
+        # Claude and Codex keep their existing order
+        self.assertEqual(delegate.candidates("normal", "claude")[0][0], "agy")
+        self.assertEqual(delegate.candidates("hard", "claude")[0][0], "gpt")
+        self.assertEqual(delegate.candidates("design", "codex")[0][0], "agy")
+
+    def test_no_recursion_guard_env_and_prompt(self):
+        # Worker prompt tells worker not to delegate or use sai-vat
+        for rules in (delegate.RULES_WRITE, delegate.RULES_READ):
+            low = rules.lower()
+            self.assertIn("worker", low)
+            self.assertIn("sai-vat", low)
+            self.assertIn("delegate", low)
+
+        # Refuses to run when SAI_VAT_WORKER is set
+        args = make_run_args(self.work, self.brief, write=False)
+        with mock.patch.dict(os.environ, {"SAI_VAT_WORKER": "1"}), \
+             mock.patch.object(delegate, "command", side_effect=AssertionError("must not launch worker")):
+            with self.assertRaises(SystemExit) as ctx:
+                delegate.run(args)
+        self.assertIn("SAI_VAT_WORKER", str(ctx.exception))
+
+        # Worker process receives SAI_VAT_WORKER=1
+        worker = "import json, os; print(json.dumps({'conversation_id': 'c1', 'response': 'flag=' + os.environ.get('SAI_VAT_WORKER', '')}))"
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SAI_VAT_WORKER", None)
+            with mock.patch.object(delegate, "command", side_effect=fake_worker_cmd(worker)), redirect_stdout(buf):
+                rc = delegate.run(args)
+        self.assertEqual(rc, 0)
+        self.assertIn("flag=1", buf.getvalue())
+
+    def test_cli_accepts_main_agy_and_refuses_when_worker_env_set(self):
+        import subprocess
+        env = os.environ.copy()
+        env["SAI_VAT_WORKER"] = "1"
+        p = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "delegate.py"), "run", "--main", "agy", "--dir", str(self.work)],
+            input="brief", text=True, capture_output=True, env=env,
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("SAI_VAT_WORKER", p.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
