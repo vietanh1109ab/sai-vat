@@ -1,0 +1,524 @@
+"""Run agy or codex workers for Claude Code or ChatGPT/Codex.
+
+  delegate.py run --level easy|normal|hard|design|review --dir D [--write] [--verify CMD] < brief
+        checks quota, picks the worker and model, runs it, runs the checks, shows the diff if short
+  delegate.py run --continue RUN_ID < feedback      same worker, same conversation, same options
+  delegate.py check | models | undo RUN_ID
+
+Exit 0 done, 1 worker or check failed, 3 nobody available.
+Logs, diff and snapshots go under delegate-runs in the main agent's home.
+"""
+import argparse, difflib, glob, hashlib, json, os, re, shutil, subprocess, sys, threading, time
+from pathlib import Path
+
+INSTALL_HOME = Path(__file__).resolve().parents[3]
+MAIN = "codex" if INSTALL_HOME.name == ".codex" or os.getenv("CODEX_THREAD_ID") else "claude"
+if INSTALL_HOME.name not in (".codex", ".claude"):
+    INSTALL_HOME = Path.home() / ".sai-vat"
+RUNS = str(INSTALL_HOME / "delegate-runs")
+KEEP_DAYS = 14
+SKIP_DIRS = {".git", "node_modules", ".next", ".nuxt", "dist", "build", "out", ".venv", "venv",
+             "__pycache__", ".cache", ".turbo", ".vercel", "target", ".gradle", "coverage"}
+MAX_COPY = 5_000_000          # bigger files are tracked but not copied
+MAX_FILES = 20_000
+# level -> (agent, model, effort, least % of quota that must be left), best first
+LEVELS = {
+    "easy": [("agy", "gemini-4-hydrogen-medium", None, 5), ("gpt", "gpt-6-luna", "medium", 25)],
+    "normal": [("agy", "gemini-4-neon-medium", None, 10), ("gpt", "gpt-6.2-sol", "medium", 25),
+               ("agy", "gemini-helium-high", None, 10), ("agy", "gemini-4-hydrogen-high", None, 10)],
+    "hard": [("gpt", "gpt-6.3-astra", "high", 10), ("agy", "gemini-4-carbon-high", None, 10),
+             ("agy", "gemini-4-neon-xhigh", None, 10)],
+    "design": [("gpt", "gpt-6.3-astra", "high", 10)],
+    "review": [("agy", "claude-opus-5-5-high", None, 10), ("gpt", "gpt-6.3-astra", "high", 10),
+               ("agy", "gemini-4-carbon-high", None, 10), ("agy", "gemini-helium-xhigh", None, 10)],
+}
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def sh(cmd, timeout=40):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, str(e)
+
+
+# ---------- finding the CLIs ----------
+
+def find_agy():
+    return shutil.which("agy")
+
+
+def find_codex():
+    """Newest codex on the machine: the one on PATH is often too old for new models."""
+    home, local = os.path.expanduser("~"), os.environ.get("LOCALAPPDATA", "")
+    found = glob.glob(os.path.join(home, ".vscode", "extensions", "openai.chatgpt-*", "bin", "*", "codex.exe"))
+    if local:
+        found += glob.glob(os.path.join(local, "OpenAI", "Codex", "bin", "**", "codex.exe"), recursive=True)
+    if shutil.which("codex"):
+        found.append(shutil.which("codex"))
+    best, best_v = None, ()
+    for path in found:
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", sh([path, "--version"])[1])
+        v = tuple(map(int, m.groups())) if m else ()
+        if v > best_v:
+            best, best_v = path, v
+    return best, ".".join(map(str, best_v))
+
+
+def codex_rpc(codex, method, params=None, timeout=25):
+    """Ask codex's own app-server. Costs no model tokens."""
+    try:
+        p = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                             creationflags=NO_WINDOW)
+    except OSError:
+        return None
+    killer = threading.Timer(timeout, p.kill)
+    killer.start()
+    try:
+        def send(o):
+            p.stdin.write(json.dumps(o) + "\n")
+            p.stdin.flush()
+        send({"id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "delegate", "version": "1.0"}}})
+        for line in p.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 1:
+                send({"method": "initialized"})
+                send({"id": 2, "method": method, "params": params or {}})
+            elif msg.get("id") == 2:
+                return msg.get("result")
+    except OSError:
+        return None
+    finally:
+        killer.cancel()
+        p.kill()
+    return None
+
+
+# ---------- check / models ----------
+
+def quota():
+    """-> ({"agy": % left for Gemini, "agy-claude": ..., "gpt": ...} with usable ones only, lines to print)"""
+    left, lines = {}, []
+    agy = find_agy()
+    code, out = sh([agy, "usage"]) if agy else (1, "not installed")
+    rows = [re.split(r"\t+", l) for l in out.splitlines() if "Remaining" in l]
+    if code or not rows:
+        lines.append("agy: NO - " + (out.splitlines() or ["no answer"])[-1][:200])
+    for r in rows:
+        key = "agy" if r[0].startswith("Gemini") else "agy-claude"
+        m = re.match(r"[\d.]+", r[2])
+        pct = float(m.group()) if m else 0
+        left[key] = min(left.get(key, 100), pct)
+        lines.append(f"{key} {r[1].replace(' Limit Remaining', '')}: {pct:g}% left")
+    codex, ver = find_codex()
+    if not codex or sh([codex, "login", "status"])[0] != 0:
+        lines.append("gpt: NO - " + ("not logged in" if codex else "codex not installed"))
+    else:
+        res = (codex_rpc(codex, "account/rateLimits/read") or {}).get("rateLimits") or {}
+        wins = [res[k] for k in ("primary", "secondary") if res.get(k)]
+        left["gpt"] = min([100 - w["usedPercent"] for w in wins], default=100)
+        for w in wins:
+            lines.append(f"gpt {(w.get('windowDurationMins') or 0) / 60:g}h: {100 - w['usedPercent']:g}% left")
+    return {k: v for k, v in left.items() if v > 0}, lines
+
+
+def check():
+    left, lines = quota()
+    print("\n".join(lines))
+    if not left:
+        print("NOBODY AVAILABLE: ask the user before doing the work yourself.")
+    return 0 if left else 3
+
+
+def candidates(level, main):
+    choices = LEVELS[level]
+    if main == "codex":
+        # Design normally has only a GPT choice. Offer the hard-level Gemini models first.
+        if level == "design":
+            choices = choices + [c for c in LEVELS["hard"] if c[0] == "agy"]
+        return sorted(choices, key=lambda c: c[0] != "agy")
+    return choices
+
+
+def pick(level, skip, main=MAIN):
+    offered = []  # what agy offers depends on the account signed in
+    t = threading.Thread(target=lambda: offered.extend(sh([find_agy() or "agy", "models"])[1].split()))
+    t.start()
+    left, lines = quota()
+    t.join()
+    for agent, model, effort, need in candidates(level, main):
+        key = "agy-claude" if agent == "agy" and model.startswith("claude") else agent
+        if agent != skip and (agent == 'gpt' or model in offered) and left.get(key, 0) >= need:
+            return agent, model, effort
+    print(f"NOBODY AVAILABLE for '{level}'. Ask the user before doing it yourself or using another level.\n"
+          + "\n".join(lines))
+    sys.exit(3)
+
+
+def models():
+    agy = find_agy()
+    if agy:
+        ids = [l.split("\t")[0] for l in sh([agy, "models"])[1].splitlines() if "\t" in l]
+        print("agy: " + " ".join(ids))
+    codex, _ = find_codex()
+    if codex:
+        for m in (codex_rpc(codex, "model/list") or {}).get("data", []):
+            print(f"gpt: {m.get('id')} - {m.get('description')}")
+    return 0
+
+
+# ---------- knowing what a run changed ----------
+
+def walk(root):
+    n = 0
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in files:
+            p = os.path.join(base, f)
+            n += 1
+            if n > MAX_FILES:
+                sys.exit(f"ERROR: more than {MAX_FILES} files in {root}; pass a narrower --dir")
+            yield os.path.relpath(p, root), p
+
+
+def is_secret(rel):
+    name = os.path.basename(rel).lower()
+    return (name.startswith(".env") or name.endswith((".pem", ".key", ".pfx"))
+            or name in {"auth.json", "credentials.json", "token.json", "tokens.json"})
+
+
+def fingerprint(root):
+    out = {}
+    for rel, p in walk(root):
+        try:
+            if is_secret(rel) or os.path.getsize(p) > MAX_COPY:
+                s = os.stat(p)
+                out[rel] = f"stat:{s.st_size}:{s.st_mtime_ns}"
+            else:
+                with open(p, "rb") as fh:
+                    out[rel] = hashlib.sha1(fh.read()).hexdigest()
+        except OSError:
+            pass
+    return out
+
+
+def snapshot(root, dest):
+    before = fingerprint(root)
+    for rel, h in before.items():
+        if h.startswith("stat:") or is_secret(rel):
+            continue
+        to = os.path.join(dest, rel)
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        try:
+            shutil.copy2(os.path.join(root, rel), to)
+        except OSError:
+            pass
+    return before
+
+
+def read_lines(path):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return []
+    return None if b"\0" in data[:4000] else data.decode("utf-8", "replace").splitlines(True)
+
+
+def compare(root, snap, before, after, patch_file):
+    changes, patch = [], []
+    for rel in sorted(set(before) | set(after)):
+        if before.get(rel) == after.get(rel):
+            continue
+        kind = "new" if rel not in before else "DELETED" if rel not in after else "edit"
+        note = ""
+        if is_secret(rel):
+            note = " (secret file, content not logged)"
+        elif not (before.get(rel, "") + after.get(rel, "")).count("stat:"):
+            a, b = read_lines(os.path.join(snap, rel)), read_lines(os.path.join(root, rel))
+            if a is not None and b is not None:
+                d = list(difflib.unified_diff(a, b, "a/" + rel, "b/" + rel))
+                patch += [l if l.endswith("\n") else l + "\n" for l in d]
+                note = " +%d -%d" % (sum(l[0] == "+" for l in d[2:]), sum(l[0] == "-" for l in d[2:]))
+        changes.append((kind, rel, note))
+    with open(patch_file, "w", encoding="utf-8") as fh:
+        fh.writelines(patch)
+    return changes
+
+
+# ---------- run ----------
+
+def lock_dir(root):
+    """One writer per folder. The OS drops the lock if this process dies."""
+    os.makedirs(os.path.join(RUNS, "locks"), exist_ok=True)
+    key = hashlib.sha1(os.path.normcase(root).encode()).hexdigest()[:16]
+    fh = open(os.path.join(RUNS, "locks", key), "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"ERROR: another worker is already writing in {root}; wait for it to finish")
+    return fh
+
+
+def prune():
+    for d in glob.glob(os.path.join(RUNS, "2*-*")):
+        if os.path.isdir(d) and time.time() - os.path.getmtime(d) > KEEP_DAYS * 86400:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+RULES_WRITE = """
+
+---
+House rules: work only inside {dir}. Do only what the brief asks. Never open or print .env files, keys or
+credentials. Do not deploy, publish, push, send anything, or delete files the brief does not name. If something
+is unclear or blocks you, stop and say so instead of guessing. Finish with a short report of at most 6 lines:
+which checks you ran and their real result, what is left or uncertain. No code, no list of edits."""
+RULES_READ = """
+
+---
+House rules: this is read-only, do not create or change any file. Never open or print .env files, keys or
+credentials. If you cannot find something, say so instead of guessing. Answer in at most 20 lines, conclusion
+first, and cite file:line for every claim about the code."""
+
+
+def command(a, prompt, root, rundir):
+    if a.agent == "gpt":
+        codex, _ = find_codex()
+        if not codex:
+            sys.exit("ERROR: codex not found")
+        opts = ["--json", "--skip-git-repo-check", "-m", a.model, "-o", os.path.join(rundir, "result.md"),
+                "-c", f'model_reasoning_effort="{a.effort or "medium"}"',
+                "-c", f'sandbox_mode="{"workspace-write" if a.write else "read-only"}"',
+                "-c", 'approval_policy="never"']
+        for i in a.image:
+            opts += ["-i", os.path.abspath(i)]
+        return [codex, "exec"] + (["resume"] if a.session else []) + opts + ([a.session] if a.session else []) + ["-"], prompt
+    agy = find_agy()
+    if not agy:
+        sys.exit("ERROR: agy not found")
+    cmd = [agy, "--model", a.model, "--output-format", "json", "--add-dir", root,
+           "--mode", "accept-edits" if a.write else "plan"]
+    if a.allow:  # this run only; anything not listed stays denied
+        cmd += ["--settings", json.dumps({"permissions": {"allow": [f"command({c})" for c in a.allow]}})]
+    prompt += ("\nUse your file tools to read and search, not shell commands. Shell commands allowed here: "
+               + (", ".join(a.allow) or "none") + ". Write plain path:line, no links. Run each one alone, exactly as written, with no cd or chaining.")
+    if a.effort:
+        cmd += ["--effort", a.effort]
+    if a.session:
+        cmd += ["--conversation", a.session]
+    if a.image:
+        prompt += "\n\nLook at these images first: " + ", ".join(os.path.abspath(i) for i in a.image)
+    if len(prompt) > 20_000:  # Windows command-line limit
+        full = os.path.join(rundir, "prompt.md")
+        with open(full, "w", encoding="utf-8") as fh:
+            fh.write(prompt)
+        cmd += ["--add-dir", rundir]
+        prompt = f"Read {full} in full and carry it out."
+    return cmd + ["-p", prompt], None
+
+
+def parse(a, out, rundir):
+    """-> (session id, final text, tokens, warnings)"""
+    session, text, tokens, warn, tools = a.session, "", None, [], 0
+    if a.agent == "gpt":
+        for line in out.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            session = e.get("thread_id") or session
+            tools += e.get("type") == "item.completed" and e["item"].get("type") not in (
+                "agent_message", "reasoning", "error", "todo_list")
+            if e.get("type") == "turn.completed":
+                u = e.get("usage", {})
+                tokens = u.get("input_tokens", 0) + u.get("output_tokens", 0)
+            if e.get("type") in ("error", "turn.failed"):
+                text = str(e.get("message") or e.get("error"))
+        res = os.path.join(rundir, "result.md")
+        if os.path.exists(res):
+            with open(res, encoding="utf-8", errors="replace") as fh:
+                text = fh.read().strip() or text
+        if not tools:
+            warn.append("it opened no file and ran no command, so this answer is NOT based on the code")
+    else:
+        try:
+            e = json.loads(out[out.index("{"):])
+            session = e.get("conversation_id") or session
+            text = str(e.get("response") or e.get("result") or e.get("error") or "")
+            tokens = (e.get("usage") or {}).get("total_tokens")
+            denied = [d.get("display_name") or d.get("action") for d in e.get("denied_actions") or []]
+            if denied:
+                warn.append(f"denied actions: {', '.join(map(str, denied))} (allow a shell command with --allow)")
+        except ValueError:
+            text = out
+        with open(os.path.join(rundir, "result.md"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return session, text.strip(), tokens, warn
+
+
+def run(a):
+    if a.cont:
+        with open(os.path.join(RUNS, os.path.basename(a.cont), "meta.json"), encoding="utf-8") as fh:
+            m = json.load(fh)
+        a.agent, a.model, a.effort, a.dir, a.write = m["agent"], m["model"], m["effort"], m["dir"], m["write"]
+        a.session, a.allow, a.verify = m["session"], a.allow or m["allow"], a.verify or m["verify"]
+    elif not a.dir:
+        sys.exit("ERROR: --dir is missing")
+    elif a.level:
+        a.agent, a.model, a.effort = pick(a.level, a.skip, a.main)
+    elif not (a.agent and a.model):
+        sys.exit("ERROR: give --level, or --agent with --model, or --continue")
+    root = os.path.abspath(a.dir)
+    if not os.path.isdir(root):
+        sys.exit(f"ERROR: no such folder: {root}")
+    if a.brief:
+        with open(a.brief, encoding="utf-8-sig") as fh:
+            brief = fh.read().strip()
+    else:
+        brief = sys.stdin.read().strip()
+    if not brief:
+        sys.exit("ERROR: the brief is empty")
+    prune()
+    lock = lock_dir(root) if a.write else None
+    run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{a.agent}-{os.getpid()}"
+    rundir = os.path.join(RUNS, run_id)
+    snap = os.path.join(rundir, "before")
+    os.makedirs(snap)
+    with open(os.path.join(rundir, "brief.md"), "w", encoding="utf-8") as fh:
+        fh.write(brief)
+    a.allow = list(dict.fromkeys(a.allow + (a.verify if a.write else [])))
+    before = snapshot(root, snap) if a.write else fingerprint(root)
+
+    prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
+    cmd, stdin = command(a, prompt, root, rundir)
+    t0, timed_out = time.time(), False
+    p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                         errors="replace", creationflags=NO_WINDOW)
+    try:
+        out, err = p.communicate(stdin, timeout=a.timeout * 60)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if os.name == "nt":
+            sh(["taskkill", "/T", "/F", "/PID", str(p.pid)])
+        p.kill()
+        out, err = p.communicate()
+    with open(os.path.join(rundir, "log.txt"), "w", encoding="utf-8") as fh:
+        fh.write(out + "\n--- stderr ---\n" + err)
+
+    session, text, tokens, warn = parse(a, out, rundir)
+    after = fingerprint(root)
+    patch = os.path.join(rundir, "changes.patch")
+    changes = compare(root, snap, before, after, patch) if a.write else \
+        [("CHANGED IN READ-ONLY RUN", r, "") for r in sorted(set(before) | set(after)) if before.get(r) != after.get(r)]
+    with open(os.path.join(rundir, "meta.json"), "w", encoding="utf-8") as fh:
+        json.dump({"dir": root, "write": a.write, "session": session, "agent": a.agent,
+                   "model": a.model, "effort": a.effort, "allow": a.allow, "verify": a.verify,
+                   "before": {r: before.get(r) for _, r, _ in changes},
+                   "after": {r: after.get(r) for _, r, _ in changes}}, fh)
+    ok = p.returncode == 0 and bool(text) and not timed_out
+    print(f"{'DONE' if ok else 'TIMED OUT' if timed_out else 'FAILED (exit %s)' % p.returncode}"
+          f" {run_id} | {a.model} {a.effort or ''} | {time.time() - t0:.0f}s")
+    for kind, rel, note in changes[:30]:
+        print(f"  {kind} {rel}{note}")
+    if len(changes) > 30:
+        print(f"  ... and {len(changes) - 30} more files")
+    if a.write and not changes:
+        print("WARNING: no file changed")
+    for w in warn:
+        print("WARNING: " + w)
+    for c in a.verify if ok else []:
+        try:
+            v = subprocess.run(c, shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", stdin=subprocess.DEVNULL, timeout=600, creationflags=NO_WINDOW)
+            code, tail = v.returncode, (v.stdout + v.stderr).strip()
+        except subprocess.TimeoutExpired:
+            code, tail = "timeout", ""
+        ok = ok and code == 0
+        print(f"CHECK {'PASS' if code == 0 else f'FAIL ({code})'}: {c}")
+        if code != 0:
+            print(tail[-1500:])
+    del lock
+    print("REPORT (a claim, not proof): " + text[:a.max_chars]
+          + (" [cut, rest in result.md]" if len(text) > a.max_chars else ""))
+    if not text and err.strip():
+        print("STDERR: " + err.strip()[-600:])
+    if a.write and changes:
+        with open(patch, encoding="utf-8") as fh:
+            diff = fh.read()
+        if diff.count("\n") <= a.diff:
+            print("DIFF:\n" + diff)
+        else:
+            print(f"DIFF: {diff.count(chr(10))} lines, in {patch}")
+    return 0 if ok else 1
+
+
+def undo(a):
+    rundir = os.path.join(RUNS, os.path.basename(a.run_id))
+    with open(os.path.join(rundir, "meta.json"), encoding="utf-8") as fh:
+        meta = json.load(fh)
+    if not meta["write"]:
+        sys.exit("ERROR: that run was read-only, there is nothing to undo")
+    now = fingerprint(meta["dir"])
+    for rel, was in meta["before"].items():
+        cur, src = os.path.join(meta["dir"], rel), os.path.join(rundir, "before", rel)
+        if now.get(rel) != meta["after"][rel]:
+            print(f"SKIPPED {rel}: changed again after this run")
+        elif was is None:
+            aside = os.path.join(rundir, "undone", rel)
+            os.makedirs(os.path.dirname(aside), exist_ok=True)
+            shutil.move(cur, aside)
+            print(f"moved away {rel} -> {aside}")
+        elif os.path.exists(src):
+            os.makedirs(os.path.dirname(cur), exist_ok=True)
+            shutil.copy2(src, cur)
+            print(f"restored {rel}")
+        else:
+            print(f"SKIPPED {rel}: no copy was kept (secret or too big)")
+    return 0
+
+
+if __name__ == "__main__":
+    for s in (sys.stdin, sys.stdout, sys.stderr):
+        s.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check")
+    sub.add_parser("models")
+    r = sub.add_parser("run")
+    r.add_argument("--main", choices=["claude", "codex"], default=MAIN, help="main agent for worker preference")
+    r.add_argument("--level", choices=list(LEVELS))
+    r.add_argument("--skip", choices=["agy", "gpt"], help="with --level: do not use this vendor")
+    r.add_argument("--continue", dest="cont", metavar="RUN_ID")
+    r.add_argument("--verify", action="append", default=[], metavar="CMD", help="run by this script afterwards")
+    r.add_argument("--diff", type=int, default=80, help="show the diff if it has at most this many lines")
+    r.add_argument("--agent", choices=["agy", "gpt"])
+    r.add_argument("--model")
+    r.add_argument("--effort")
+    r.add_argument("--dir")
+    r.add_argument("--brief", help="file; default is stdin")
+    r.add_argument("--write", action="store_true")
+    r.add_argument("--allow", action="append", default=[], metavar="CMD",
+                   help="agy only: a shell command it may run, e.g. 'npm run build' (repeatable)")
+    r.set_defaults(session=None)
+    r.add_argument("--image", action="append", default=[])
+    r.add_argument("--timeout", type=int, default=30, help="minutes")
+    r.add_argument("--max-chars", type=int, default=1800)
+    u = sub.add_parser("undo")
+    u.add_argument("run_id")
+    args = ap.parse_args()
+    sys.exit({"check": check, "models": models}[args.cmd]() if args.cmd in ("check", "models")
+             else run(args) if args.cmd == "run" else undo(args))

@@ -1,0 +1,45 @@
+# Sai vặt
+
+**Skill** giúp Claude Code hoặc ChatGPT/Codex giao một phần việc cho trợ lý AI có chi phí thấp hơn. Trợ lý chính vẫn kiểm tra kết quả và trả lời bạn. Khi Codex làm chính, skill ưu tiên `agy` vì trợ lý GPT dùng chung hạn mức với Codex.
+
+**Popup** là chú cua nhỏ bám theo cửa sổ Claude hoặc ChatGPT trên Windows. Bấm vào cua để xem hạn mức còn lại của từng tài khoản ChatGPT và Gemini trong Antigravity.
+
+## Cài trong 3 bước
+
+1. Chuẩn bị Windows, Python 3.10+ có lệnh `python` và ít nhất một CLI đã đăng nhập (`codex` hoặc `agy`). Để dùng popup, cần thêm ứng dụng Claude hoặc ChatGPT trên máy, Tkinter và Pillow (`python -m pip install Pillow` nếu thiếu).
+2. Tải ZIP, giải nén vào thư mục bạn có quyền ghi và muốn giữ lâu dài. Mở PowerShell tại đó.
+3. Chạy `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Popup`. Bỏ `-Popup` nếu chỉ cần skill. Mở lại Claude Code hoặc Codex để nhận skill.
+
+Trình cài hỏi trước khi thay thư mục skill trong `~/.claude/skills` hoặc `~/.codex/skills`. Tùy chọn `-Popup` mở cua ngay và tạo lối tắt trong Startup để chạy khi bạn đăng nhập Windows. Trình cài không cần quyền quản trị và không tải thêm gì.
+
+## Dùng thử
+
+- Nhắn “Sai vặt, nhờ trợ lý đọc thư mục này và tóm tắt cách chạy thử. Không sửa tệp.” Chỉ giao nội dung bạn được phép chia sẻ.
+- Mở Claude hoặc ChatGPT. Cua đi theo cửa sổ bạn đang dùng và ẩn khi cả hai đóng hoặc thu nhỏ. Kéo cua để đổi chỗ riêng cho từng ứng dụng.
+- Bấm cua rồi bấm một vòng để xem phần trăm và giờ đặt lại. Nửa trên là 5 giờ, nửa dưới là tuần. Bấm chuột phải vào cua để cập nhật hoặc tắt. Muốn mở lại, chạy `pythonw .\popup\quota-popup.pyw`.
+
+## Chọn cửa sổ và thêm tài khoản
+
+Lần đầu chạy, popup tìm thư mục `~/.codex` và lệnh `agy`, rồi tạo `popup/accounts.json` trên máy. Nếu chưa có tài khoản, hãy đăng nhập CLI trước rồi thêm mục theo mẫu [accounts.example.json](popup/accounts.example.json).
+
+- Đặt `attach` là `both` (mặc định), `claude` hoặc `chatgpt`.
+- Thêm một dòng trong danh sách `accounts` cho mỗi hồ sơ đã đăng nhập. Đặt `name` tùy ý. Với `gpt`, `home` là thư mục Codex, ví dụ `~/.codex`. Với `agy`, để trống cho hồ sơ mặc định hoặc ghi thư mục người dùng của hồ sơ riêng.
+- Chỉ điền đường dẫn, đừng dán thông tin đăng nhập. Tắt rồi mở lại cua để áp dụng.
+
+## Dữ liệu và kết nối
+
+Popup đọc cấu hình, vị trí cua và kết quả từ CLI. Mỗi 10 phút, nó nhờ CLI kiểm tra đăng nhập và hỏi hạn mức qua `codex app-server` (`account/rateLimits/read`) hoặc `agy usage`. Chính CLI dùng thông tin đăng nhập lưu trên máy. Nếu bạn bấm đăng nhập, popup mở lệnh đăng nhập của CLI tương ứng.
+
+Mã trong kho không kết nối trực tiếp đến máy chủ nào và không tự gửi tệp đăng nhập đi đâu. CLI quyết định các máy chủ sẽ liên hệ. Chỉ xem mã ở đây thì không thể xác nhận danh sách tên miền hay lưu lượng khác của CLI.
+
+Khi giao việc, CLI gửi yêu cầu và nội dung cần xử lý cho nhà cung cấp AI. Skill lưu nhật ký, thay đổi và bản sao cục bộ cho tác vụ ghi trong `delegate-runs` bên dưới `~/.claude` hoặc `~/.codex`. Tránh giao thư mục chứa bí mật hoặc dữ liệu khách hàng.
+
+## Gỡ
+
+Chạy `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1` tại thư mục đã giải nén. Trình gỡ bỏ lối tắt và skill đã cài, khôi phục bản cũ nếu có và giữ lại các tệp bạn đã sửa. Cấu hình popup và nhật ký làm việc vẫn ở trên máy.
+
+## English summary
+
+Delegate tasks from Claude Code or ChatGPT/Codex to an `agy` or Codex worker. The optional Windows mascot shows remaining usage on Claude and ChatGPT windows. Run `install.ps1` with `-Popup` for both features, or `uninstall.ps1` to remove them.
+
+Not affiliated with OpenAI, Anthropic or Google.

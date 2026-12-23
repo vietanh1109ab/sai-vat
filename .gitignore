@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+accounts.json
+popup/settings.json
+.sai-vat-install.json
+.env*
+auth.json
+credentials*.json
+*.key
+*.pem
+*.pfx

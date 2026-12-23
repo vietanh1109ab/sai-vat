@@ -1,0 +1,122 @@
+param(
+    [switch]$Popup,
+    [string]$HomeDir
+)
+$ErrorActionPreference = 'Stop'
+$isolated = $PSBoundParameters.ContainsKey('HomeDir')
+if (-not $isolated) { $HomeDir = $HOME }
+$HomeDir = (Get-Item -LiteralPath $HomeDir).FullName
+$receipt = Join-Path $HomeDir '.sai-vat-install.json'
+$state = [PSCustomObject]@{ claude = $null; codex = $null; popup = $null }
+if (Test-Path -LiteralPath $receipt) {
+    $state = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+
+function Save-SaiVatReceipt {
+    $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding UTF8
+}
+
+function Get-SaiVatHash($Path) {
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+if ($Popup) {
+    $scriptPath = Join-Path $PSScriptRoot 'popup\quota-popup.pyw'
+    $startup = if ($isolated) { Join-Path $HomeDir 'Startup' } else { [Environment]::GetFolderPath('Startup') }
+    $link = Join-Path $startup 'Sai Vat Quota.lnk'
+    if ((Test-Path -LiteralPath $link) -and (Get-SaiVatHash $link) -ne $state.popup.hash) {
+        throw "Existing shortcut left unchanged: $link"
+    }
+    $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+    $pythonw = & $python -B -c "import sys, tkinter, PIL, pathlib; assert sys.version_info >= (3,10); print(pathlib.Path(sys.executable).with_name('pythonw.exe'))"
+    if ($LASTEXITCODE -ne 0 -or !$pythonw -or !(Test-Path -LiteralPath $pythonw -PathType Leaf)) {
+        throw 'Popup requires Python 3.10+, pythonw.exe, tkinter and Pillow.'
+    }
+}
+
+foreach ($agent in 'claude', 'codex') {
+    $base = Join-Path $HomeDir ".$agent"
+    $newBase = !(Test-Path -LiteralPath $base -PathType Container)
+    if ($newBase -and ($isolated -or !(Get-Command $agent -ErrorAction SilentlyContinue))) { continue }
+    $skills = Join-Path $base 'skills'
+    $dest = Join-Path $skills 'sai-vat'
+    $backup = Join-Path $base 'sai-vat.before-install'
+    foreach ($parent in $base, $skills) {
+        if ((Test-Path -LiteralPath $parent) -and
+            ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular folder: $parent"
+        }
+    }
+    $previous = $state.$agent
+    $exists = Test-Path -LiteralPath $dest
+    if ($exists) {
+        $answer = Read-Host "Replace $dest ? [y/N]"
+        if ($answer -notin 'y', 'yes') { continue }
+        $item = Get-Item -LiteralPath $dest -Force
+        if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular folder: $dest"
+        }
+    }
+    if (!$previous) {
+        if ($exists -and (Test-Path -LiteralPath $backup)) { throw "Backup already exists: $backup" }
+        $entry = [PSCustomObject]@{
+            base = $newBase
+            skills = !(Test-Path -LiteralPath $skills)
+            backup = $exists
+            doc = $null
+            script = $null
+        }
+        if ($exists) {
+            if ((Resolve-Path -LiteralPath $dest).Path -ne $dest) { throw "Unexpected path: $dest" }
+            Move-Item -LiteralPath $dest -Destination $backup
+        }
+        $state.$agent = $entry
+    } else {
+        $entry = $previous
+    }
+    $scripts = Join-Path $dest 'scripts'
+    if (Test-Path -LiteralPath $scripts) {
+        if ((Get-Item -LiteralPath $scripts -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Expected a regular folder: $scripts"
+        }
+    }
+    [IO.Directory]::CreateDirectory($scripts) | Out-Null
+    $source = Join-Path $PSScriptRoot 'skill\sai-vat'
+    foreach ($file in 'SKILL.md', 'scripts\delegate.py') {
+        $key = if ($file -eq 'SKILL.md') { 'doc' } else { 'script' }
+        $entry.$key = Get-SaiVatHash (Join-Path $source $file)
+        Save-SaiVatReceipt
+        Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $dest $file) -Force
+    }
+    Write-Host "Installed $dest"
+}
+
+if (!$state.claude -and !$state.codex) { Write-Host 'No skill installed. Check your Claude Code or Codex setup.' }
+if ($Popup) {
+    $newStartup = !(Test-Path -LiteralPath $startup)
+    if ($newStartup) { [IO.Directory]::CreateDirectory($startup) | Out-Null }
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($link)
+    $shortcut.TargetPath = $pythonw
+    $shortcut.Arguments = '"{0}" --startup-link "{1}"' -f $scriptPath, $link
+    $shortcut.WorkingDirectory = Split-Path -Parent $scriptPath
+    $shortcut.IconLocation = (Join-Path $PSScriptRoot 'popup\quota.ico') + ',0'
+    $shortcut.Save()
+    $state.popup = [PSCustomObject]@{
+        hash = Get-SaiVatHash $link
+        startup = $newStartup -or $state.popup.startup
+    }
+    Save-SaiVatReceipt
+    $start = New-Object System.Diagnostics.ProcessStartInfo
+    $start.FileName = $pythonw
+    $start.Arguments = $shortcut.Arguments
+    $start.WorkingDirectory = $shortcut.WorkingDirectory
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    if ($isolated) {
+        foreach ($name in 'HOME','USERPROFILE','LOCALAPPDATA','APPDATA') { $start.EnvironmentVariables[$name] = $HomeDir }
+        $start.EnvironmentVariables['PATH'] = Join-Path $env:SystemRoot 'System32'
+    }
+    $process = [Diagnostics.Process]::Start($start)
+    Write-Host "Popup started (PID $($process.Id)). Shortcut: $link"
+}

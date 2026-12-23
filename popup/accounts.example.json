@@ -1,0 +1,7 @@
+{
+  "attach": "both",
+  "accounts": [
+    {"type": "gpt", "name": "ChatGPT", "home": "~/.codex"},
+    {"type": "agy", "name": "Antigravity", "home": ""}
+  ]
+}
