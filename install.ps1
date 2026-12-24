@@ -1,6 +1,7 @@
 param(
     [switch]$Popup,
     [switch]$NoPopup,
+    [switch]$NoCodexRule,
     [switch]$Yes,
     [string]$HomeDir
 )
@@ -10,10 +11,10 @@ $isolated = $PSBoundParameters.ContainsKey('HomeDir')
 if (-not $isolated) { $HomeDir = $HOME }
 $HomeDir = (Get-Item -LiteralPath $HomeDir).FullName
 $receipt = Join-Path $HomeDir '.sai-vat-install.json'
-$state = [PSCustomObject]@{ claude = $null; codex = $null; agy = $null; popup = $null }
+$state = [PSCustomObject]@{ claude = $null; codex = $null; agy = $null; popup = $null; codexRule = $null }
 if (Test-Path -LiteralPath $receipt) {
     $loaded = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
-    foreach ($k in 'claude', 'codex', 'agy', 'popup') {
+    foreach ($k in 'claude', 'codex', 'agy', 'popup', 'codexRule') {
         if ($loaded.PSObject.Properties[$k]) { $state.$k = $loaded.$k }
     }
 }
@@ -120,6 +121,32 @@ foreach ($t in $targets) {
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $dest $file) -Force
     }
     Write-Host "Installed $dest"
+    if ($agent -eq 'codex' -and !$NoCodexRule) {
+        $rules = Join-Path $base 'rules'
+        $rule = Join-Path $rules 'sai-vat.rules'
+        $newRules = !(Test-Path -LiteralPath $rules)
+        if (!$newRules -and ((Get-Item -LiteralPath $rules -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular folder: $rules"
+        }
+        if (Test-Path -LiteralPath $rule) {
+            $item = Get-Item -LiteralPath $rule -Force
+            if (!$state.codexRule -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Get-SaiVatHash $rule) -ne $state.codexRule.hash) {
+                Write-Warning "Existing rule left unchanged: $rule"
+                continue
+            }
+        } else {
+            [IO.Directory]::CreateDirectory($rules) | Out-Null
+            $scriptFile = Join-Path $scripts 'delegate.py'
+            $line = 'prefix_rule(pattern=["python", ["{0}", "{1}"]], decision="allow")' -f
+                $scriptFile.Replace('\', '/'), $scriptFile.Replace('\', '\\')
+            $writer = [IO.StreamWriter]::new([IO.File]::Open($rule, 'CreateNew', 'Write'), [Text.UTF8Encoding]::new($false))
+            try { $writer.WriteLine($line) } finally { $writer.Dispose() }
+            $state.codexRule = [PSCustomObject]@{ hash = Get-SaiVatHash $rule; rules = $newRules }
+            Save-SaiVatReceipt
+        }
+        Write-Warning "This rule lets Python run only the installed delegate.py outside the Codex sandbox: $rule"
+    }
 }
 
 if (!$state.claude -and !$state.codex -and !$state.agy) {

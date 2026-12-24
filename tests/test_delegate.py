@@ -1,7 +1,9 @@
 import argparse
+import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -29,6 +31,146 @@ def fake_worker_cmd(py_code):
     def _command(a, prompt, root, rundir):
         return [sys.executable, "-c", py_code], None
     return _command
+
+
+class CodexBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.home = self.base / "home"
+        self.work = self.home / "Local" / "Temp" / "project"
+        self.work.mkdir(parents=True)
+        self.brief = self.home / "brief.md"
+        self.brief.write_text("test", encoding="utf-8")
+        env = mock.patch.dict(os.environ, {
+            "HOME": str(self.home), "USERPROFILE": str(self.home),
+            "LOCALAPPDATA": str(self.home / "Local"), "APPDATA": str(self.base / "Roaming"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CODEX_THREAD_ID", None)
+        script = self.home / ".codex/skills/sai-vat/scripts/delegate.py"
+        script.parent.mkdir(parents=True)
+        script.write_bytes((SCRIPTS_DIR / "delegate.py").read_bytes())
+        spec = importlib.util.spec_from_file_location("installed", script)
+        self.locked = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.locked)
+
+    def save_meta(self, **updates):
+        folder = Path(self.locked.RUNS) / "old"
+        folder.mkdir(parents=True, exist_ok=True)
+        meta = vars(make_run_args(self.work, self.brief))
+        meta.update(updates)
+        (folder / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    def test_lock_follows_install_even_with_main_claude_and_saved_options(self):
+        for opt in ("allow", "verify"):
+            params = {opt: ["echo test"]}
+            with self.subTest(opt=opt), self.assertRaisesRegex(SystemExit, "Run the checks yourself"):
+                self.locked.run(make_run_args(self.work, self.brief, **params))
+            with self.assertRaisesRegex(SystemExit, "Run the checks yourself"):
+                self.locked.run(make_run_args(self.work, self.brief, cont="missing", **params))
+            self.save_meta(**params)
+            with self.assertRaisesRegex(SystemExit, "Run the checks yourself"):
+                self.locked.run(make_run_args(self.work, self.brief, cont="old"))
+
+    def test_protected_directories_before_quota_and_from_meta(self):
+        for path in (Path(self.home.anchor), self.base, self.home, self.home / ".codex",
+                     self.home / ".claude/skills", self.home / ".gemini", self.home / ".ssh/sub",
+                     self.home / ".custom", self.base / "Roaming", self.base / "Roaming/sub",
+                     self.home / "AppData/Local/agy", self.home / "Documents",
+                     self.home / "Documents/PowerShell/sub"):
+            with self.subTest(path=path), mock.patch.object(self.locked, "pick") as pick:
+                with self.assertRaisesRegex(SystemExit, "protected --dir"):
+                    self.locked.run(make_run_args(path, self.brief, agent=None, model=None, level="easy"))
+                pick.assert_not_called()
+        if os.name == "nt":
+            with self.assertRaisesRegex(SystemExit, "protected --dir"):
+                self.locked.work_dir("\\\\?\\" + str(self.home / ".codex"))
+        self.save_meta(dir=str(self.home / ".codex"))
+        with self.assertRaisesRegex(SystemExit, "protected --dir"):
+            self.locked.run(make_run_args(self.work, self.brief, cont="old"))
+        with self.assertRaisesRegex(SystemExit, "protected --dir"):
+            self.locked.undo(argparse.Namespace(run_id="old"))
+        self.save_meta()
+        with self.assertRaisesRegex(SystemExit, "protected --dir"):
+            self.locked.run(make_run_args(self.home, self.brief, cont="old"))
+
+    def test_temp_and_nested_dot_folder_allowed_but_link_to_protected_folder_refused(self):
+        for path in (self.work, self.work / ".nested", self.base / "Roaming-other", self.home / "AppData/Local/Temp/x",
+                     self.home / "Documents/project"):
+            self.assertEqual(self.locked.work_dir(path), str(path))
+        link = self.work / "link"
+        target = self.home / ".codex"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                           check=True, capture_output=True)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(SystemExit, "protected --dir"):
+            self.locked.work_dir(link / "skills")
+        self.save_meta(before={"link/file": None}, after={"link/file": None})
+        with self.assertRaisesRegex(SystemExit, "outside --dir"):
+            self.locked.undo(argparse.Namespace(run_id="old"))
+
+    def test_run_id_traversal_refused_on_every_host(self):
+        for host in (delegate, self.locked):
+            for bad in ("../old", "a/b", "a\\b", "a..b", "..", "C:old"):
+                with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "invalid run id"):
+                    host.run(make_run_args(self.work, self.brief, cont=bad))
+                with self.assertRaisesRegex(SystemExit, "invalid run id"):
+                    host.undo(argparse.Namespace(run_id=bad))
+
+    def test_startup_absolutizes_inputs_and_ignores_caller_programs(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.home)
+        for name in ("agy.cmd", "codex.bat", "agy", "codex"):
+            (self.home / name).touch(mode=0o755)
+        os.environ["PATH"] = os.pathsep.join((".", str(self.home)))
+        with mock.patch.object(delegate, "run") as run, mock.patch.object(delegate, "sh") as sh:
+            delegate.main(["run", "--dir", "Local/Temp/project", "--brief", "brief.md",
+                           "--image", "a.png", "--image", "b.png"])
+            args = run.call_args.args[0]
+            self.assertEqual((args.dir, args.brief), (str(self.work), str(self.brief)))
+            self.assertEqual(args.image, [str(self.home / name) for name in ("a.png", "b.png")])
+            self.assertNotEqual(Path.cwd(), self.home)
+            self.assertIsNone(delegate.find_agy())
+            self.assertEqual(delegate.find_codex(), (None, ""))
+            with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                delegate.pick("easy")
+            sh.assert_not_called()
+
+    def test_non_codex_install_still_verifies_in_dir_with_codex_main_and_thread(self):
+        os.environ["CODEX_THREAD_ID"] = "thread"
+        (self.work / "marker").touch()
+        args = make_run_args(self.work, self.brief, main="codex", allow=["echo test"],
+                             verify=[f'"{sys.executable}" -c "open(\'marker\').close()"'])
+        worker = fake_worker_cmd("print('{\"response\":\"ok\"}')")
+        with mock.patch.object(delegate, "RUNS", str(self.base / "runs")), \
+             mock.patch.object(delegate, "command", side_effect=worker), redirect_stdout(io.StringIO()):
+            self.assertEqual(delegate.run(args), 0)
+
+    def test_sandbox_hint_and_login_failure(self):
+        with mock.patch.object(delegate, "find_agy", return_value=None), \
+             mock.patch.object(delegate, "find_codex", return_value=("codex", "")), \
+             mock.patch.object(delegate, "sh", return_value=(1, "")):
+            with redirect_stdout(io.StringIO()) as buf:
+                self.assertEqual(delegate.check(), 3)
+            self.assertNotIn("HINT:", buf.getvalue())
+            self.assertIn("login check failed (not logged in, or blocked by a sandbox)", buf.getvalue())
+            os.environ["CODEX_THREAD_ID"] = "thread"
+            with redirect_stdout(io.StringIO()) as buf:
+                self.assertEqual(delegate.check(), 3)
+                with self.assertRaises(SystemExit) as exc:
+                    delegate.pick("easy")
+            self.assertEqual(exc.exception.code, 3)
+            hints = [line for line in buf.getvalue().splitlines() if line.startswith("HINT:")]
+            self.assertEqual(len(hints), 2)
+            for hint in hints:
+                self.assertIn(f'python "{Path(delegate.__file__).resolve()}"', hint)
+                self.assertIn("no variables, pipes, ; or &", hint)
+                self.assertIn("Do not read delegate.py", hint)
 
 
 class DelegateHardeningTests(unittest.TestCase):

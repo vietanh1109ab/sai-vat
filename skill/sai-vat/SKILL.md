@@ -1,6 +1,6 @@
 ---
 name: sai-vat
-description: Delegate a bounded task to a lower-cost agy or Codex worker from Claude Code, ChatGPT/Codex or Antigravity. Use for code or document changes, multi-file reading, search, research, or requests like "sai vặt", "giao việc", "agy", "gpt", "codex" and "tiết kiệm token".
+description: Delegate to a lower-cost agy or Codex worker from Claude Code, ChatGPT/Codex or Antigravity. Use for any task that writes anything or needs several files read, search, research, or requests like "sai vặt", "giao việc", "agy", "gpt", "codex" and "tiết kiệm token".
 ---
 
 # Sai vặt
@@ -8,16 +8,22 @@ description: Delegate a bounded task to a lower-cost agy or Codex worker from Cl
 The app you are in is the main agent. Choose the task, brief the worker, check its work and answer the user.
 Only delegate material the user allows you to share with the worker's provider.
 
-Resolve `scripts/delegate.py` relative to this SKILL.md. From any installation, run the script
-by absolute path and pass the actual workspace via `--dir`. For example, in PowerShell with
-`$skillDir` set to the directory containing this file and a UTF-8 brief outside the workspace,
+Run `scripts/delegate.py` beside this skill by absolute path. Pass the workspace via `--dir`.
+
+## Codex
+
+Write the UTF-8 brief to a file first. Use your actual full paths in one plain command so the rule matches.
+No variables, pipes, `;` or `&`.
 
 ```powershell
-python "$skillDir/scripts/delegate.py" run --level normal --dir "$PWD" --brief "$briefFile" --write --verify "npm run build"
+python "C:/Users/Windows/.codex/skills/sai-vat/scripts/delegate.py" run --level normal --dir "C:/code/project" --brief "C:/code/brief.md" --write
 ```
 
-Give the goal and why it matters, starting paths, constraints, user preferences and rejected options.
-The script also accepts a brief on stdin. It checks quota, picks a model, runs the worker and checks, then shows short diffs.
+No `--verify` or `--allow`. Run checks yourself afterwards. On failure, report the message. Do not read `delegate.py` to debug it.
+
+## All hosts
+
+Give the goal, starting paths, constraints, user preferences and rejected options.
 
 - When Codex or Antigravity leads, prefer the other vendor to save main quota (Antigravity still uses cheap `agy` for
   `easy`). Each installation detects its host automatically; from Antigravity pass `--main agy` (or `--main codex` /
@@ -28,7 +34,7 @@ The script also accepts a brief on stdin. It checks quota, picks a model, runs t
   With `--level`, `--agent` alone restricts the pick to that agent, `--effort` overrides the level's effort, and a
   no-change failure from a rejected model, auto-denied tool permission with no usable result, or empty output
   automatically falls back to the next candidate (exit 3 if none left).
-- No `--write` = read-only. `--verify` repeats. `--allow "<cmd>"` lets agy run one more exact command. `--image <file>`.
+- No `--write` = read-only. `--image <file>`. Outside Codex, stdin briefs, repeatable `--verify` and agy `--allow "<cmd>"` are supported.
 - `--continue <run id>` sends a correction to the same worker. `undo <run id>` reverts a run. `check` shows quota only.
 - For long jobs use background execution when supported and wait for completion. One writer per folder. Read-only runs can be parallel.
 
@@ -43,7 +49,7 @@ The script also accepts a brief on stdin. It checks quota, picks a model, runs t
    if secret files are in `--dir` (the worker can read them). Write runs temporarily copy secrets for `undo`; unchanged
    copies are deleted when the run ends, secret values are masked in the run log (best effort), while a changed or deleted secret's old copy stays in the run folder until the
    14-day prune.
-5. **Not done until you checked.** The report is only a claim. You need: `CHECK PASS`, only expected files changed, and
+5. **Not done until you checked.** The report is only a claim. Require passing checks, only expected files changed, and
    the diff read (all of it for auth, money, data, deletion or build config changes; the key parts otherwise). UI: one
    small screenshot. Research: open one or two cited lines. Distrust anything with a `WARNING`.
 6. **Wrong result:** 1st time `--continue` with the exact error; 2nd time a higher level or the other vendor; 3rd time

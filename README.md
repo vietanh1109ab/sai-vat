@@ -12,6 +12,9 @@
 
 Trình cài đặt skill cho `~/.claude/skills`, `~/.codex/skills` và `~/.gemini/config/skills` (hỏi trước khi thay trừ khi có `-Yes`), đồng thời mở cua ngay và tạo một lối tắt chung trong Startup cho cả ba ứng dụng. Nếu thiếu điều kiện chạy popup và bạn không truyền `-Popup`, trình cài chỉ cảnh báo và vẫn cài skill. Trình cài không cần quyền quản trị và không tải thêm gì.
 
+Khi cài cho Codex, trình cài tạo `~/.codex/rules/sai-vat.rules` để cho phép Python chạy riêng bản `delegate.py` đã cài bên ngoài sandbox của Codex.
+Thêm `-NoCodexRule` để bỏ qua bước tạo rule. Với bản Codex, hãy tự chạy các lệnh kiểm tra sau khi worker hoàn tất.
+
 ## Dùng thử
 
 - Nhắn “Sai vặt, nhờ trợ lý đọc thư mục này và tóm tắt cách chạy thử. Không sửa tệp.” Chỉ giao nội dung bạn được phép chia sẻ.

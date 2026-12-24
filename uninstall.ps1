@@ -6,8 +6,8 @@ $HomeDir = (Get-Item -LiteralPath $HomeDir).FullName
 $receipt = Join-Path $HomeDir '.sai-vat-install.json'
 if (!(Test-Path -LiteralPath $receipt)) { Write-Host 'Nothing installed.'; return }
 $loaded = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
-$state = [PSCustomObject]@{ claude = $null; codex = $null; agy = $null; popup = $null }
-foreach ($k in 'claude', 'codex', 'agy', 'popup') {
+$state = [PSCustomObject]@{ claude = $null; codex = $null; agy = $null; popup = $null; codexRule = $null }
+foreach ($k in 'claude', 'codex', 'agy', 'popup', 'codexRule') {
     if ($loaded.PSObject.Properties[$k]) { $state.$k = $loaded.$k }
 }
 
@@ -22,6 +22,22 @@ function Remove-SaiVatEmptyDirectory($Path) {
     if ((Test-Path -LiteralPath $Path -PathType Container) -and
         !(Get-ChildItem -LiteralPath $Path -Force | Select-Object -First 1)) {
         [IO.Directory]::Delete($Path)
+    }
+}
+
+if ($state.codexRule) {
+    $base = Join-Path $HomeDir '.codex'
+    $rules = Join-Path $base 'rules'
+    $rule = Join-Path $rules 'sai-vat.rules'
+    $linked = @($base, $rules) | Where-Object {
+        (Test-Path -LiteralPath $_) -and ((Get-Item -LiteralPath $_ -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    }
+    if ($linked -or (Test-SaiVatChanged $rule $state.codexRule.hash)) {
+        Write-Warning "Rule changed since installation. Kept $rule"
+    } else {
+        if (Test-Path -LiteralPath $rule) { Remove-Item -LiteralPath $rule }
+        if ($state.codexRule.rules) { Remove-SaiVatEmptyDirectory $rules }
+        $state.codexRule = $null
     }
 }
 
@@ -86,7 +102,7 @@ if ($state.popup) {
         Write-Host 'Removed popup shortcut.'
     }
 }
-if ($state.claude -or $state.codex -or $state.agy -or $state.popup) {
+if ($state.claude -or $state.codex -or $state.agy -or $state.popup -or $state.codexRule) {
     $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $receipt -Encoding UTF8
 } else {
     Remove-Item -LiteralPath $receipt

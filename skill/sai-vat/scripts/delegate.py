@@ -11,9 +11,19 @@ Logs, diff and snapshots go under delegate-runs in the main agent's home.
 import argparse, difflib, fnmatch, glob, hashlib, json, os, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 
+
+def resolved_path(path):
+    path = Path(path).resolve()
+    # Windows preserves the extended-length prefix even for the same directory.
+    if os.name == "nt" and str(path).startswith("\\\\?\\"):
+        name = str(path)[4:]
+        path = Path("\\\\" + name[4:] if name.upper().startswith("UNC\\") else name)
+    return path
+
+
 def detect_install(path=__file__):
-    base = Path(path).resolve().parents[3]
-    if base.name == ".codex":
+    base = resolved_path(path).parents[3]
+    if base.name.lower() == ".codex":
         return "codex", base
     if base.name == "config" and base.parent.name == ".gemini":
         return "agy", base
@@ -23,6 +33,7 @@ def detect_install(path=__file__):
 
 
 MAIN, INSTALL_HOME = detect_install()
+CODEX_LOCKED = INSTALL_HOME.name.lower() == ".codex"
 RUNS = str(INSTALL_HOME / "delegate-runs")
 KEEP_DAYS = 14
 SKIP_DIRS = {".git", "node_modules", ".next", ".nuxt", "dist", ".venv", "venv",
@@ -56,6 +67,15 @@ def sh(cmd, timeout=40):
 
 # ---------- finding the CLIs ----------
 
+def leave_caller_dir():
+    # Both shutil.which and CreateProcess can search cwd on Windows.
+    caller = resolved_path(Path.cwd())
+    safe = resolved_path(sys.executable).parent
+    os.chdir(safe if safe != caller else resolved_path(__file__).parent)
+    os.environ["PATH"] = os.pathsep.join(
+        p for p in os.get_exec_path() if os.path.isabs(p) and resolved_path(p) != caller)
+
+
 def find_agy():
     return shutil.which("agy")
 
@@ -66,8 +86,9 @@ def find_codex():
     found = glob.glob(os.path.join(home, ".vscode", "extensions", "openai.chatgpt-*", "bin", "*", "codex.exe"))
     if local:
         found += glob.glob(os.path.join(local, "OpenAI", "Codex", "bin", "**", "codex.exe"), recursive=True)
-    if shutil.which("codex"):
-        found.append(shutil.which("codex"))
+    cli = shutil.which("codex")
+    if cli:
+        found.append(cli)
     best, best_v = None, ()
     for path in found:
         m = re.search(r"(\d+)\.(\d+)\.(\d+)", sh([path, "--version"])[1])
@@ -129,7 +150,8 @@ def quota():
         lines.append(f"{key} {r[1].replace(' Limit Remaining', '')}: {pct:g}% left")
     codex, ver = find_codex()
     if not codex or sh([codex, "login", "status"])[0] != 0:
-        lines.append("gpt: NO - " + ("not logged in" if codex else "codex not installed"))
+        lines.append("gpt: NO - " + ("login check failed (not logged in, or blocked by a sandbox)"
+                                     if codex else "codex not installed"))
     else:
         res = (codex_rpc(codex, "account/rateLimits/read") or {}).get("rateLimits") or {}
         wins = [res[k] for k in ("primary", "secondary") if isinstance(res.get(k), dict) and "usedPercent" in res[k]]
@@ -143,11 +165,18 @@ def quota():
     return {k: v for k, v in left.items() if v is None or v > 0}, lines
 
 
+def sandbox_hint():
+    if os.getenv("CODEX_THREAD_ID"):
+        print(f'HINT: Probably blocked by the Codex sandbox. Run one plain command: python "{Path(__file__).resolve()}" ... '
+              "with no variables, pipes, ; or & so the sai-vat rule matches. Do not read delegate.py to debug it.")
+
+
 def check():
     left, lines = quota()
     print("\n".join(lines))
     if not left:
         print("NOBODY AVAILABLE: ask the user before doing the work yourself.")
+        sandbox_hint()
     return 0 if left else 3
 
 
@@ -167,7 +196,8 @@ def candidates(level, main):
 
 def pick(level, skip=None, main=MAIN, agent=None, tried=()):
     offered = []  # what agy offers depends on the account signed in
-    t = threading.Thread(target=lambda: offered.extend(sh([find_agy() or "agy", "models"])[1].split()))
+    agy = find_agy()
+    t = threading.Thread(target=lambda: offered.extend(sh([agy, "models"])[1].split()) if agy else None)
     t.start()
     left, lines = quota()
     t.join()
@@ -185,6 +215,7 @@ def pick(level, skip=None, main=MAIN, agent=None, tried=()):
         return fallback
     print(f"NOBODY AVAILABLE for '{level}'. Ask the user before doing it yourself or using another level.\n"
           + "\n".join(lines))
+    sandbox_hint()
     sys.exit(3)
 
 
@@ -453,7 +484,8 @@ def parse(a, out, rundir):
             tokens = (e.get("usage") or {}).get("total_tokens")
             denied = [d.get("display_name") or d.get("action") for d in e.get("denied_actions") or []]
             if denied:
-                warn.append(f"denied actions: {', '.join(map(str, denied))} (allow a shell command with --allow)")
+                advice = "run the check yourself" if CODEX_LOCKED else "allow a shell command with --allow"
+                warn.append(f"denied actions: {', '.join(map(str, denied))} ({advice})")
         except ValueError:
             text = out
         with open(os.path.join(rundir, "result.md"), "w", encoding="utf-8") as fh:
@@ -493,18 +525,51 @@ def fallback_reason(a, code, timed_out, out, err, text, warn, changes):
     return None
 
 
+def run_folder(run_id):
+    if not re.fullmatch(r"[\w.-]+", run_id) or ".." in run_id or run_id == ".":
+        sys.exit("ERROR: invalid run id")
+    return os.path.join(RUNS, run_id)
+
+
+def work_dir(folder):
+    if not CODEX_LOCKED:
+        return os.path.abspath(folder)
+    home = INSTALL_HOME.parent
+    root = resolved_path(folder)
+    roaming = resolved_path(os.getenv("APPDATA") or home / "AppData" / "Roaming")
+    # Programs and startup scripts live here; a worker writing them would run code later, outside any sandbox.
+    appdata, documents = home / "AppData", home / "Documents"
+    profiles = (documents / "WindowsPowerShell", documents / "PowerShell")
+    if (any(p.is_relative_to(root) or root.is_relative_to(p) for p in profiles)
+            or (root.is_relative_to(appdata) and not root.is_relative_to(appdata / "Local" / "Temp"))
+            or root == root.parent or home.is_relative_to(root) or root.is_relative_to(roaming)
+            or (root.is_relative_to(home) and root.relative_to(home).parts[0].startswith("."))):
+        sys.exit(f"ERROR: Codex installation refuses protected --dir: {root}")
+    return str(root)
+
+
+def validate_run_options(a):
+    if CODEX_LOCKED and (a.verify or a.allow):
+        sys.exit("ERROR: Codex installation refuses --verify and --allow. Run the checks yourself afterwards.")
+    return work_dir(a.dir) if a.dir else None
+
+
 def run(a):
     if os.environ.get("SAI_VAT_WORKER"):
         sys.exit("ERROR: already inside a sai-vat worker (SAI_VAT_WORKER is set); do the task yourself instead of delegating")
     from_level, only_agent, user_effort = False, None, a.effort
-    if a.cont:
-        with open(os.path.join(RUNS, os.path.basename(a.cont), "meta.json"), encoding="utf-8") as fh:
+    root = validate_run_options(a)
+    if a.cont is not None:
+        with open(os.path.join(run_folder(a.cont), "meta.json"), encoding="utf-8") as fh:
             m = json.load(fh)
         a.agent, a.model, a.effort, a.dir, a.write = m["agent"], m["model"], m["effort"], m["dir"], m["write"]
         a.session, a.allow, a.verify = m["session"], a.allow or m["allow"], a.verify or m["verify"]
-    elif not a.dir:
+        root = validate_run_options(a)
+    if not root:
         sys.exit("ERROR: --dir is missing")
-    elif a.model and not a.agent:
+    if not os.path.isdir(root):
+        sys.exit(f"ERROR: no such folder: {root}")
+    if a.model and not a.agent:
         sys.exit("ERROR: --model requires --agent")
     elif a.agent and a.model:
         pass
@@ -514,9 +579,6 @@ def run(a):
         a.effort = user_effort or effort
     else:
         sys.exit("ERROR: give --level, or --agent with --model, or --continue")
-    root = os.path.abspath(a.dir)
-    if not os.path.isdir(root):
-        sys.exit(f"ERROR: no such folder: {root}")
     if a.brief:
         with open(a.brief, encoding="utf-8-sig") as fh:
             brief = fh.read().strip()
@@ -653,14 +715,17 @@ def run(a):
 
 
 def undo(a):
-    rundir = os.path.join(RUNS, os.path.basename(a.run_id))
+    rundir = run_folder(a.run_id)
     with open(os.path.join(rundir, "meta.json"), encoding="utf-8") as fh:
         meta = json.load(fh)
+    root = work_dir(meta["dir"])
     if not meta["write"]:
         sys.exit("ERROR: that run was read-only, there is nothing to undo")
-    now = fingerprint(meta["dir"])
+    now = fingerprint(root)
     for rel, was in meta["before"].items():
-        cur, src = os.path.join(meta["dir"], rel), os.path.join(rundir, "before", rel)
+        cur, src = os.path.join(root, rel), os.path.join(rundir, "before", rel)
+        if CODEX_LOCKED and not resolved_path(cur).is_relative_to(root):
+            sys.exit(f"ERROR: undo path outside --dir: {rel}")
         if now.get(rel) != meta["after"][rel]:
             print(f"SKIPPED {rel}: changed again after this run")
         elif was is None:
@@ -677,9 +742,7 @@ def undo(a):
     return 0
 
 
-if __name__ == "__main__":
-    for s in (sys.stdin, sys.stdout, sys.stderr):
-        s.reconfigure(encoding="utf-8", errors="replace")
+def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check")
@@ -694,17 +757,24 @@ if __name__ == "__main__":
     r.add_argument("--agent", choices=["agy", "gpt"])
     r.add_argument("--model")
     r.add_argument("--effort")
-    r.add_argument("--dir")
-    r.add_argument("--brief", help="file; default is stdin")
+    r.add_argument("--dir", type=os.path.abspath)
+    r.add_argument("--brief", type=os.path.abspath, help="file; default is stdin")
     r.add_argument("--write", action="store_true")
     r.add_argument("--allow", action="append", default=[], metavar="CMD",
                    help="agy only: a shell command it may run, e.g. 'npm run build' (repeatable)")
     r.set_defaults(session=None)
-    r.add_argument("--image", action="append", default=[])
+    r.add_argument("--image", action="append", type=os.path.abspath, default=[])
     r.add_argument("--timeout", type=int, default=30, help="minutes")
     r.add_argument("--max-chars", type=int, default=1800)
     u = sub.add_parser("undo")
     u.add_argument("run_id")
-    args = ap.parse_args()
-    sys.exit({"check": check, "models": models}[args.cmd]() if args.cmd in ("check", "models")
-             else run(args) if args.cmd == "run" else undo(args))
+    args = ap.parse_args(argv)
+    leave_caller_dir()
+    return ({"check": check, "models": models}[args.cmd]() if args.cmd in ("check", "models")
+            else run(args) if args.cmd == "run" else undo(args))
+
+
+if __name__ == "__main__":
+    for s in (sys.stdin, sys.stdout, sys.stderr):
+        s.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main())

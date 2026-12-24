@@ -1,3 +1,5 @@
+import ast
+import hashlib
 import json
 import os
 import subprocess
@@ -44,16 +46,54 @@ class InstallerTests(unittest.TestCase):
         for key in ("claude", "codex", "agy"):
             self.assertIsNotNone(receipt[key], key)
         self.assertIsNone(receipt["popup"])
+        rule = self.home / ".codex/rules/sai-vat.rules"
+        data = rule.read_bytes()
+        self.assertEqual(receipt["codexRule"]["hash"], hashlib.sha256(data).hexdigest().upper())
+        self.assertIn("outside the Codex sandbox", p.stdout)
+        script = self.home / ".codex/skills/sai-vat/scripts/delegate.py"
+        call = ast.parse(data.decode("utf-8"), mode="eval").body  # Also rejects a BOM.
+        self.assertEqual(call.func.id, "prefix_rule")
+        self.assertEqual(call.args, [])
+        self.assertEqual({k.arg: ast.literal_eval(k.value) for k in call.keywords}, {
+            "pattern": ["python", [script.as_posix(), str(script)]], "decision": "allow"})
 
         u = run_ps(UNINSTALL_PS1, ["-HomeDir", str(self.home)])
         self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
         self.assertFalse((self.home / ".sai-vat-install.json").exists())
+        self.assertFalse(rule.parent.exists())
         for rel in (
             ".claude/skills/sai-vat",
             ".codex/skills/sai-vat",
             ".gemini/config/skills/sai-vat",
         ):
             self.assertFalse((self.home / rel).exists(), rel)
+
+    def test_no_codex_rule(self):
+        (self.home / ".codex").mkdir()
+        p = run_ps(INSTALL_PS1, ["-HomeDir", str(self.home), "-NoPopup", "-NoCodexRule"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((self.home / ".codex/skills/sai-vat/scripts/delegate.py").is_file())
+        self.assertFalse((self.home / ".codex/rules").exists())
+        self.assertNotIn("outside the Codex sandbox", p.stdout)
+
+    def test_foreign_and_edited_rules_survive_reinstall_and_uninstall(self):
+        for foreign in (True, False):
+            with self.subTest(foreign=foreign):
+                home = self.home / ("foreign" if foreign else "edited")
+                rule = home / ".codex/rules/sai-vat.rules"
+                rule.parent.mkdir(parents=True)
+                args = ["-HomeDir", str(home), "-NoPopup", "-Yes"]
+                if not foreign:
+                    p = run_ps(INSTALL_PS1, args)
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertTrue(rule.is_file())
+                rule.write_bytes(b"# custom rule\n")
+                p = run_ps(INSTALL_PS1, args)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(rule.read_bytes(), b"# custom rule\n")
+                u = run_ps(UNINSTALL_PS1, ["-HomeDir", str(home)])
+                self.assertEqual(u.returncode, 0, u.stdout + u.stderr)
+                self.assertEqual(rule.read_bytes(), b"# custom rule\n")
 
     def test_yes_replaces_existing_skill_with_single_backup_and_restores(self):
         dest = self.home / ".gemini" / "config" / "skills" / "sai-vat"
@@ -62,6 +102,7 @@ class InstallerTests(unittest.TestCase):
 
         p1 = run_ps(INSTALL_PS1, ["-HomeDir", str(self.home), "-NoPopup", "-Yes"])
         self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertFalse((self.home / ".codex").exists())
         backup = self.home / ".gemini" / "config" / "sai-vat.before-install"
         self.assertEqual((backup / "SKILL.md").read_text(encoding="utf-8"), "old custom skill\n")
         self.assertNotEqual((dest / "SKILL.md").read_text(encoding="utf-8"), "old custom skill\n")
