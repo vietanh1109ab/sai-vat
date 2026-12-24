@@ -39,6 +39,9 @@ class InstallerTests(unittest.TestCase):
         ):
             dest = self.home / rel
             self.assertTrue((dest / "SKILL.md").is_file(), rel)
+            doc = (dest / "SKILL.md").read_text(encoding="utf-8")
+            self.assertNotIn("{{DELEGATE_PY}}", doc)
+            self.assertIn((dest.resolve() / "scripts" / "delegate.py").as_posix(), doc)
             self.assertTrue((dest / "scripts" / "delegate.py").is_file(), rel)
 
         self.assertFalse((self.home / "Startup").exists())

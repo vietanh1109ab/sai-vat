@@ -116,9 +116,23 @@ foreach ($t in $targets) {
     $source = Join-Path $PSScriptRoot 'skill\sai-vat'
     foreach ($file in 'SKILL.md', 'scripts\delegate.py') {
         $key = if ($file -eq 'SKILL.md') { 'doc' } else { 'script' }
-        $entry.$key = Get-SaiVatHash (Join-Path $source $file)
-        Save-SaiVatReceipt
-        Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $dest $file) -Force
+        $from = Join-Path $source $file
+        $to = Join-Path $dest $file
+        if ($key -eq 'doc') {
+            # The Codex example has to name this machine's installed script, or its rule will not match.
+            $installed = (Join-Path $scripts 'delegate.py').Replace('\', '/')
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes(
+                [IO.File]::ReadAllText($from).Replace('{{DELEGATE_PY}}', $installed))
+            $sha = [Security.Cryptography.SHA256]::Create()
+            $entry.doc = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+            $sha.Dispose()
+            Save-SaiVatReceipt
+            [IO.File]::WriteAllBytes($to, $bytes)
+        } else {
+            $entry.$key = Get-SaiVatHash $from
+            Save-SaiVatReceipt
+            Copy-Item -LiteralPath $from -Destination $to -Force
+        }
     }
     Write-Host "Installed $dest"
     if ($agent -eq 'codex' -and !$NoCodexRule) {

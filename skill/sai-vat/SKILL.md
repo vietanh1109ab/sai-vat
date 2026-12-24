@@ -12,11 +12,11 @@ Run `scripts/delegate.py` beside this skill by absolute path. Pass the workspace
 
 ## Codex
 
-Write the UTF-8 brief to a file first. Use your actual full paths in one plain command so the rule matches.
+Write the UTF-8 brief to a file first. Use full paths in one plain command so the rule matches. The installer fills in the script path.
 No variables, pipes, `;` or `&`.
 
 ```powershell
-python "C:/Users/Windows/.codex/skills/sai-vat/scripts/delegate.py" run --level normal --dir "C:/code/project" --brief "C:/code/brief.md" --write
+python "{{DELEGATE_PY}}" run --level normal --dir "C:/code/project" --brief "C:/code/brief.md" --write
 ```
 
 No `--verify` or `--allow`. Run checks yourself afterwards. On failure, report the message. Do not read `delegate.py` to debug it.
