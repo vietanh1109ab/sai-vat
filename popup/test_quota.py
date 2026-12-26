@@ -571,6 +571,389 @@ class Windows(unittest.TestCase):
             self.assertIn("Chưa đăng nhập", ui.detail(*ui.cells()[0])[1])
             self.assertIsNotNone(ui.card)
 
+    def _make_mini(self, accounts, settings=None, accounts_path=None, settings_path=None):
+        p = self.p
+        ui = p.Mini.__new__(p.Mini)
+        ui.root, ui.s = Mock(), 1
+        ui.settings = {} if settings is None else settings
+        ui.accounts = [dict(a) for a in accounts]
+        ui.accounts_path = accounts_path
+        ui.settings_path = settings_path
+        ui.out, ui.jobs = queue.Queue(), queue.Queue()
+        ui.pending, ui.busy = set(), set()
+        ui.results, ui.good, ui.notes, ui.was_in, ui.dups, ui._emails = {}, {}, {}, {}, {}, {}
+        ui.updated, ui.login, ui.tools = p.time.time(), None, {}
+        ui._seq = 0
+        ui._tokens = [ui._new_token() for _ in ui.accounts]
+        with patch.object(p, "Layer", side_effect=[Mock(), Mock()]), patch.object(p.tk, "Menu"):
+            ui._build()
+        ui.target, ui.anchor, ui.off = 2, (0, 0, 900, 700), [178, 78]
+        def _record_draw(img, x, y):
+            ui.pop.box = (x, y, img.width, img.height)
+        ui.pop.draw.side_effect = _record_draw
+        return ui
+
+    def test_popup_shows_email_every_state_and_login_hint(self):
+        p = self.p
+        self.assertTrue(p.Mini.include_email)
+        settings = {}
+        p.q.remember_email(settings, GPT, "remembered@example.invalid", path=None)
+        ui = self._make_mini([GPT], settings=settings)
+
+        # loading
+        ui.pending = {0}
+        _, rows = ui.detail(*ui.cells()[0])
+        self.assertIn("remembered@example.invalid", rows)
+        self.assertIn("Đang đọc…", rows)
+
+        # ok
+        ui.pending = set()
+        lim = p.q.Limit("5 giờ", 63.0, None)
+        ui.results[0] = p.q.Result("ok", "remembered@example.invalid", [lim])
+        ui.good[0] = ui.results[0]
+        _, rows = ui.detail(*ui.cells()[0])
+        self.assertIn("remembered@example.invalid", rows)
+
+        # unreadable with stale limits
+        ui.results[0] = p.q.Result("unknown", "", reason="lỗi mạng")
+        title, rows = ui.detail(*ui.cells()[0])
+        self.assertIn("(số cũ)", title)
+        self.assertIn("remembered@example.invalid", rows)
+
+        # unreadable without stale limits
+        ui.good.clear()
+        _, rows = ui.detail(*ui.cells()[0])
+        self.assertIn("remembered@example.invalid", rows)
+        self.assertIn("lỗi mạng", rows)
+
+        # logged out
+        ui.results[0] = p.q.Result("out")
+        _, rows = ui.detail(*ui.cells()[0])
+        self.assertIn("remembered@example.invalid", rows)
+        self.assertIn("Chưa đăng nhập", rows)
+
+        # logging in again names the email to sign in with
+        ui.login = p.q.Login(0, Mock(), ui._token_at(0))
+        _, rows = ui.detail(*ui.cells()[0])
+        self.assertTrue(any("remembered@example.invalid" in r for r in rows if isinstance(r, str)))
+        ui.copied = p.time.time() + 10
+        _, rows = ui.detail(*ui.cells()[0])
+        self.assertTrue(any("remembered@example.invalid" in r for r in rows if isinstance(r, str)))
+
+    def test_popup_remove_confirm_cancel_and_confirm_flow(self):
+        p = self.p
+        tmp = tempfile.TemporaryDirectory(dir=HERE)
+        self.addCleanup(tmp.cleanup)
+        acc_path = Path(tmp.name) / "accounts.json"
+        home_dir = Path(tmp.name) / "codex_home"
+        home_dir.mkdir()
+        (home_dir / "keep.txt").write_text("ok", encoding="utf-8")
+        a1 = {"type": "gpt", "name": "Nick 1", "home": str(home_dir)}
+        a2 = {"type": "agy", "name": "Nick 2", "home": ""}
+        acc_path.write_text(json.dumps({"attach": "both", "extra": 7, "accounts": [a1, a2]}), encoding="utf-8")
+        settings = {}
+        p.q.remember_email(settings, a1, "nick1@example.invalid", path=None)
+
+        ui = self._make_mini([a1, a2], settings=settings, accounts_path=str(acc_path))
+        ui.results = {0: p.q.Result("out"), 1: p.q.Result("ok", "nick2@example.invalid", [p.q.Limit("Gemini 5 giờ", 50, None)])}
+        ui.good = {1: ui.results[1]}
+        ui.open, ui.hover = True, 0
+        ui.paint_pop()
+        self.assertIsNotNone(ui.btn_remove)
+
+        # Clicking remove enters confirm without starting login
+        ui.start_login = Mock()
+        bx, by = ui.pop.box[0], ui.pop.box[1]
+        rx = bx + (ui.btn_remove[0] + ui.btn_remove[2]) // 2
+        ry = by + (ui.btn_remove[1] + ui.btn_remove[3]) // 2
+        ui._pick(rx, ry)
+        ui.start_login.assert_not_called()
+        self.assertEqual(ui.confirm_remove, ui._token_at(0))
+        ctitle, crows = ui.confirm_detail(0)
+        self.assertIn("Nick 1", ctitle)
+        self.assertIn("nick1@example.invalid", crows)
+        self.assertIsNotNone(ui.btn_confirm_yes)
+        self.assertIsNotNone(ui.btn_confirm_no)
+
+        # Clicking cancel exits confirm and keeps accounts intact
+        nx = ui.pop.box[0] + (ui.btn_confirm_no[0] + ui.btn_confirm_no[2]) // 2
+        ny = ui.pop.box[1] + (ui.btn_confirm_no[1] + ui.btn_confirm_no[3]) // 2
+        ui._pick(nx, ny)
+        self.assertIsNone(ui.confirm_remove)
+        self.assertEqual(len(ui.accounts), 2)
+
+        # Clicking remove then confirm removes only from accounts.json, updates UI immediately
+        rx = ui.pop.box[0] + (ui.btn_remove[0] + ui.btn_remove[2]) // 2
+        ry = ui.pop.box[1] + (ui.btn_remove[1] + ui.btn_remove[3]) // 2
+        ui._pick(rx, ry)
+        yx = ui.pop.box[0] + (ui.btn_confirm_yes[0] + ui.btn_confirm_yes[2]) // 2
+        yy = ui.pop.box[1] + (ui.btn_confirm_yes[1] + ui.btn_confirm_yes[3]) // 2
+        ui._pick(yx, yy)
+        self.assertIsNone(ui.confirm_remove)
+        self.assertEqual([a["name"] for a in ui.accounts], ["Nick 2"])
+        saved = json.loads(acc_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["attach"], "both")
+        self.assertEqual(saved["extra"], 7)
+        self.assertEqual([a["name"] for a in saved["accounts"]], ["Nick 2"])
+        self.assertTrue((home_dir / "keep.txt").is_file())
+
+
+class EmailMemoryAndConfigRemove(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=HERE)
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def test_email_memory_keyed_by_type_and_home_persists_and_updates(self):
+        settings_path = self.dir / "settings.json"
+        home_a = str(self.dir / "codex_a")
+        home_b = str(self.dir / "codex_b")
+        a_gpt = {"name": "Nick A", "type": "gpt", "home": home_a}
+        a_agy = {"name": "Agy A", "type": "agy", "home": home_a}
+        b_gpt = {"name": "Nick B", "type": "gpt", "home": home_b}
+
+        settings = {"claude": [100, 50]}
+        self.assertTrue(q.remember_email(settings, a_gpt, "a@example.invalid", settings_path))
+        self.assertTrue(q.remember_email(settings, a_agy, "agy@example.invalid", settings_path))
+        self.assertTrue(q.remember_email(settings, b_gpt, "b@example.invalid", settings_path))
+        # Never overwrite known email with empty/whitespace
+        self.assertFalse(q.remember_email(settings, a_gpt, "", settings_path))
+        self.assertFalse(q.remember_email(settings, a_gpt, "   ", settings_path))
+        self.assertEqual(q.known_email(settings, a_gpt), "a@example.invalid")
+        # Reload from disk: other settings preserved, keyed by type+home (not list order or name)
+        reloaded = q.load_settings(settings_path)
+        self.assertEqual(reloaded["claude"], [100, 50])
+        self.assertEqual(q.known_email(reloaded, {"name": "Renamed", "type": "gpt", "home": home_a}), "a@example.invalid")
+        self.assertEqual(q.known_email(reloaded, a_agy), "agy@example.invalid")
+        self.assertEqual(q.known_email(reloaded, b_gpt), "b@example.invalid")
+        # Signing in with a different email updates stored value
+        self.assertTrue(q.remember_email(reloaded, a_gpt, "new-a@example.invalid", settings_path))
+        self.assertEqual(q.known_email(q.load_settings(settings_path), a_gpt), "new-a@example.invalid")
+
+    def test_remove_from_config_preserves_keys_and_folder_and_is_atomic(self):
+        acc_path = self.dir / "accounts.json"
+        folder = self.dir / "profile_1"
+        folder.mkdir()
+        marker = folder / "session.txt"
+        marker.write_text("keep", encoding="utf-8")
+        raw = {
+            "attach": "agy",
+            "custom": {"flag": True},
+            "accounts": [
+                {"type": "gpt", "name": "First", "home": str(folder), "note": "x"},
+                {"type": "agy", "name": "Second", "home": "", "extra": 42},
+            ],
+        }
+        acc_path.write_text(json.dumps(raw), encoding="utf-8")
+        _, loaded = q.load_config(acc_path)
+        with patch.object(q.os, "replace", wraps=os.replace) as repl:
+            self.assertTrue(q.remove_account_from_config(loaded[0], acc_path, index=0))
+        repl.assert_called_once()
+        after = json.loads(acc_path.read_text(encoding="utf-8"))
+        self.assertEqual(after["attach"], "agy")
+        self.assertEqual(after["custom"], {"flag": True})
+        self.assertEqual(after["accounts"], [{"type": "agy", "name": "Second", "home": "", "extra": 42}])
+        self.assertTrue(marker.is_file())
+        self.assertEqual([p.name for p in self.dir.glob(".tmp-*.json")], [])
+
+    def test_remove_from_legacy_list_config_and_atomic_failure(self):
+        acc_path = self.dir / "accounts.json"
+        acc_path.write_text(json.dumps([
+            {"type": "gpt", "name": "One", "home": str(self.dir / "p1")},
+            {"type": "agy", "name": "Two", "home": ""},
+        ]), encoding="utf-8")
+        _, loaded = q.load_config(acc_path)
+        with patch.object(q.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                q.remove_account_from_config(loaded[0], acc_path, index=0)
+        # Original file untouched and temp file cleaned up
+        self.assertEqual(len(json.loads(acc_path.read_text(encoding="utf-8"))), 2)
+        self.assertEqual([p.name for p in self.dir.glob(".tmp-*.json")], [])
+        # Normal removal on list format succeeds
+        self.assertTrue(q.remove_account_from_config(loaded[0], acc_path, index=0))
+        self.assertEqual(json.loads(acc_path.read_text(encoding="utf-8")), [{"type": "agy", "name": "Two", "home": ""}])
+
+
+class RemovalRacesAndWindowUI(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=HERE)
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def _make_stub_app(self, accounts, acc_path, settings_path, settings=None):
+        app = q.App.__new__(q.App)
+        app.root = Mock()
+        app.accounts = [dict(a) for a in accounts]
+        app.settings = {} if settings is None else settings
+        app.accounts_path = str(acc_path)
+        app.settings_path = str(settings_path)
+        app.out, app.jobs = queue.Queue(), queue.Queue()
+        app.results, app.good, app.notes, app.was_in, app.dups, app._emails = {}, {}, {}, {}, {}, {}
+        app.busy, app.pending = set(), set()
+        app._seq = 0
+        app._tokens = [app._new_token() for _ in app.accounts]
+        app.confirm_remove, app.confirm_error = None, ""
+        app.login, app.tools, app.updated, app.hover = None, {}, None, None
+        app.render = Mock()
+        app.render_all = Mock()
+        app._rebuild_cards = Mock()
+        app._header = Mock()
+        app._alert = Mock()
+        return app
+
+    def test_removal_during_inflight_checks_routes_results_by_token(self):
+        acc_path = self.dir / "accounts.json"
+        settings_path = self.dir / "settings.json"
+        a = {"name": "A", "type": "gpt", "home": str(self.dir / "a")}
+        b = {"name": "B", "type": "gpt", "home": str(self.dir / "b")}
+        c = {"name": "C", "type": "agy", "home": str(self.dir / "c")}
+        acc_path.write_text(json.dumps({"attach": "both", "accounts": [a, b, c]}), encoding="utf-8")
+
+        app = self._make_stub_app([a, b, c], acc_path, settings_path)
+        app.refresh_all()
+        queued = []
+        while not app.jobs.empty():
+            job = app.jobs.get_nowait()
+            if job[0] == "check":
+                queued.append(job)
+        tok_a, tok_b, tok_c = [j[1] for j in queued]
+
+        # Remove A while checks for A, B, C are in flight
+        self.assertTrue(app.remove_account(0))
+        self.assertEqual([x["name"] for x in app.accounts], ["B", "C"])
+        self.assertEqual(app.pending, {0, 1})
+
+        # Result for removed A must be ignored and must not land on B (now index 0)
+        res_a = q.Result("ok", "a@example.invalid", [q.Limit("5 giờ", 10, None)])
+        app._handle(("busy", tok_a))
+        app._handle(("result", tok_a, res_a))
+        self.assertNotIn(0, app.results)
+        self.assertEqual(q.known_email(app.settings, a), "")
+
+        # Result for B must land on index 0 (B), and C on index 1 (C)
+        res_b = q.Result("ok", "b@example.invalid", [q.Limit("5 giờ", 75, None)])
+        res_c = q.Result("out")
+        app._handle(("busy", tok_b))
+        app._handle(("result", tok_b, res_b))
+        app._handle(("result", tok_c, res_c))
+        self.assertIs(app.results[0], res_b)
+        self.assertIs(app.results[1], res_c)
+        self.assertEqual(q.known_email(q.load_settings(settings_path), b), "b@example.invalid")
+        self.assertEqual(app.pending, set())
+
+    def test_removal_during_login_other_and_same_account(self):
+        acc_path = self.dir / "accounts.json"
+        settings_path = self.dir / "settings.json"
+        a = {"name": "A", "type": "gpt", "home": str(self.dir / "a")}
+        b = {"name": "B", "type": "gpt", "home": str(self.dir / "b")}
+        c = {"name": "C", "type": "agy", "home": str(self.dir / "c")}
+        acc_path.write_text(json.dumps({"attach": "both", "accounts": [a, b, c]}), encoding="utf-8")
+
+        app = self._make_stub_app([a, b, c], acc_path, settings_path)
+        proc_b = Mock()
+        lg_b = q.Login(1, proc_b, app._token_at(1))
+        app.login = lg_b
+
+        # Remove A (index 0) while B (index 1) is logging in
+        self.assertTrue(app.remove_account(0))
+        self.assertIs(app.login, lg_b)
+        self.assertEqual(lg_b.idx, 0)
+        app._handle(("url", lg_b, "https://login.example.invalid/auth"))
+        self.assertEqual(lg_b.url, "https://login.example.invalid/auth")
+        app._handle(("login_done", lg_b, 0))
+        self.assertIsNone(app.login)
+        job = app.jobs.get_nowait()
+        self.assertEqual(job[0], "check")
+        self.assertEqual(job[1], lg_b.token)
+        self.assertEqual(job[2]["name"], "B")
+
+        # Now start login on B (now index 0) and remove B itself
+        proc_b2 = Mock()
+        lg_b2 = q.Login(0, proc_b2, app._token_at(0))
+        lg_b2.timer = Mock()
+        app.login = lg_b2
+        with patch.object(q, "kill_tree") as kt:
+            self.assertTrue(app.remove_account(0))
+            time.sleep(0.05)
+        self.assertIsNone(app.login)
+        self.assertTrue(lg_b2.cancelled)
+        lg_b2.timer.cancel.assert_called_once()
+        kt.assert_called_once_with(proc_b2)
+        # Late messages for removed login are ignored and do not touch C (now index 0)
+        app._handle(("url", lg_b2, "https://late.example.invalid"))
+        app._handle(("login_done", lg_b2, 1))
+        self.assertNotIn(0, app.notes)
+
+    def test_window_cards_show_email_every_state_login_hint_and_confirm_remove(self):
+        acc_path = self.dir / "accounts.json"
+        settings_path = self.dir / "settings.json"
+        a1 = {"name": "Nick 1", "type": "gpt", "home": str(self.dir / "p1")}
+        a2 = {"name": "Nick 2", "type": "agy", "home": str(self.dir / "p2")}
+        acc_path.write_text(json.dumps({"attach": "both", "accounts": [a1, a2]}), encoding="utf-8")
+        settings = {}
+        q.remember_email(settings, a1, "nick1@example.invalid", settings_path)
+
+        root = q.tk.Tk()
+        root.withdraw()
+        self.addCleanup(lambda: root.winfo_exists() and root.destroy())
+        with patch.object(q.App, "refresh_all"), patch.object(q.threading, "Thread"):
+            app = q.App(root, [dict(a1), dict(a2)], settings,
+                        accounts_path=str(acc_path), settings_path=str(settings_path))
+
+        def card_texts(i):
+            out = []
+            def walk(w):
+                try:
+                    t = w.cget("text")
+                    if t:
+                        out.append(str(t))
+                except q.tk.TclError:
+                    pass
+                for ch in w.winfo_children():
+                    walk(ch)
+            walk(app.cards[i])
+            return out
+
+        # loading
+        self.assertIn("nick1@example.invalid", card_texts(0))
+        self.assertIn("Xóa", card_texts(0))
+
+        # ok
+        app.results[0] = q.Result("ok", "nick1@example.invalid", [q.Limit("5 giờ", 80, None)])
+        app.good[0] = app.results[0]
+        app.render_all()
+        self.assertIn("nick1@example.invalid", card_texts(0))
+
+        # logged out
+        app.results[0] = q.Result("out")
+        app.render_all()
+        self.assertIn("nick1@example.invalid", card_texts(0))
+        self.assertIn("Bị đăng xuất", card_texts(0))
+
+        # unreadable (stale and no stale)
+        app.results[0] = q.Result("unknown", reason="lỗi mạng")
+        app.render_all()
+        self.assertIn("nick1@example.invalid", card_texts(0))
+        app.good.clear()
+        app.render_all()
+        self.assertIn("nick1@example.invalid", card_texts(0))
+
+        # logging in shows which email to sign in with
+        app.login = q.Login(0, Mock(), app._token_at(0))
+        app.render_all()
+        self.assertTrue(any("nick1@example.invalid" in t and "Đăng nhập" in t for t in card_texts(0)))
+        app.login = None
+
+        # ask_remove shows confirm naming account and email, remove updates cards without restart
+        app.ask_remove(0)
+        texts = card_texts(0)
+        self.assertTrue(any("Nick 1" in t for t in texts))
+        self.assertTrue(any("nick1@example.invalid" in t for t in texts))
+        self.assertTrue(app.remove_account(0))
+        self.assertEqual(len(app.cards), 1)
+        self.assertEqual([a["name"] for a in app.accounts], ["Nick 2"])
+        self.assertEqual([a["name"] for a in json.loads(acc_path.read_text(encoding="utf-8"))["accounts"]], ["Nick 2"])
+
 
 class Pools(unittest.TestCase):
     def test_tightest_limit_decides(self):

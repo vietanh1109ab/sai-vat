@@ -5,7 +5,7 @@
 
 Chỉ dùng thư viện chuẩn. Không mở file đăng nhập, không gọi lệnh đăng xuất, không tự gửi yêu cầu mạng.
 """
-import ctypes, glob, json, math, os, queue, re, shutil, subprocess, sys, threading, time
+import ctypes, glob, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time
 from collections import namedtuple
 from ctypes import wintypes
 from dataclasses import dataclass, field
@@ -520,19 +520,103 @@ def load_accounts(path=ACCOUNTS_FILE):
     return load_config(path)[1]
 
 
-def load_settings():
+def _write_json_atomic(path, data, *, indent=None, trailing_newline=False):
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=directory)
     try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
+            if trailing_newline:
+                f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _norm_home(acc):
+    home = acc.get("home") or ("~/.codex" if acc.get("type") == "gpt" else "")
+    return os.path.normcase(os.path.normpath(os.path.expanduser(home))) if home else ""
+
+
+def account_key(acc):
+    return f"{acc['type']}:{_norm_home(acc)}"
+
+
+def known_email(settings, acc):
+    emails = settings.get("emails") if isinstance(settings, dict) else None
+    if not isinstance(emails, dict):
+        return ""
+    val = emails.get(account_key(acc))
+    return val.strip() if isinstance(val, str) else ""
+
+
+def remember_email(settings, acc, email, path=SETTINGS_FILE):
+    email = (email or "").strip()
+    if not email or not isinstance(settings, dict):
+        return False
+    emails = settings.get("emails")
+    if not isinstance(emails, dict):
+        emails = {}
+        settings["emails"] = emails
+    key = account_key(acc)
+    if emails.get(key) == email:
+        return False
+    emails[key] = email
+    if path is not None:
+        save_settings(settings, path)
+    return True
+
+
+def _same_account(raw, acc):
+    return (isinstance(raw, dict)
+            and raw.get("type") == acc.get("type")
+            and str(raw.get("name", "")) == str(acc.get("name", ""))
+            and _norm_home(raw) == _norm_home(acc))
+
+
+def remove_account_from_config(acc, path=ACCOUNTS_FILE, index=None):
+    """Remove one entry from accounts.json safely; keep other keys and never touch login folders."""
+    with open(path, encoding="utf-8-sig") as f:
+        data = json.load(f)
+    items = data.get("accounts") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("accounts phải là một danh sách")
+    pos = None
+    if index is not None and 0 <= index < len(items) and _same_account(items[index], acc):
+        pos = index
+    else:
+        pos = next((k for k, item in enumerate(items) if _same_account(item, acc)), None)
+    if pos is None:
+        matches = [k for k, item in enumerate(items)
+                   if isinstance(item, dict) and item.get("type") == acc.get("type")
+                   and _norm_home(item) == _norm_home(acc)]
+        if len(matches) == 1:
+            pos = matches[0]
+    if pos is None:
+        return False
+    del items[pos]
+    _write_json_atomic(path, data, indent=2, trailing_newline=True)
+    return True
+
+
+def load_settings(path=SETTINGS_FILE):
+    try:
+        with open(path, encoding="utf-8") as f:
             d = json.load(f)
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def save_settings(d):
+def save_settings(d, path=SETTINGS_FILE):
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(d, f)
+        _write_json_atomic(path, d)
     except OSError:
         pass
 
@@ -679,8 +763,8 @@ def dark_title_bar(root):
 # ---------- window ----------
 
 class Login:
-    def __init__(self, idx, proc):
-        self.idx, self.proc, self.url = idx, proc, None
+    def __init__(self, idx, proc, token=None):
+        self.idx, self.proc, self.token, self.url = idx, proc, token, None
         self.cancelled = self.timed_out = False
         self.timer = None
 
@@ -688,11 +772,15 @@ class Login:
 class App:
     include_email = True
 
-    def __init__(self, root, accounts, settings):
+    def __init__(self, root, accounts, settings, *, accounts_path=ACCOUNTS_FILE, settings_path=SETTINGS_FILE):
         self.root, self.accounts, self.settings = root, accounts, settings
+        self.accounts_path, self.settings_path = accounts_path, settings_path
         self.out, self.jobs = queue.Queue(), queue.Queue()
-        self.results, self.good, self.notes, self.was_in, self.dups = {}, {}, {}, {}, {}
+        self.results, self.good, self.notes, self.was_in, self.dups, self._emails = {}, {}, {}, {}, {}, {}
         self.busy, self.pending = set(), set()
+        self._seq = 0
+        self._tokens = [self._new_token() for _ in accounts]
+        self.confirm_remove, self.confirm_error = None, ""
         self.login, self.tools, self.updated, self._pos_job = None, None, None, None
         self.s = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self.topmost = tk.BooleanVar(value=bool(settings.get("topmost")))
@@ -707,6 +795,30 @@ class App:
         self.refresh_all()
         root.after(REFRESH_MS, self._auto)
         root.after(150, self._poll)
+
+    def _new_token(self):
+        self._seq = getattr(self, "_seq", 0) + 1
+        return self._seq
+
+    def _ensure_tokens(self):
+        tokens = getattr(self, "_tokens", None)
+        if tokens is None or len(tokens) != len(self.accounts):
+            self._tokens = [self._new_token() for _ in self.accounts]
+        return self._tokens
+
+    def _token_at(self, i):
+        return self._ensure_tokens()[i]
+
+    def _index_of(self, token):
+        try:
+            return self._ensure_tokens().index(token)
+        except ValueError:
+            return None
+
+    def account_email(self, i):
+        acc = self.accounts[i]
+        res, good = self.results.get(i), self.good.get(i)
+        return ((res and res.email) or known_email(self.settings, acc) or (good and good.email) or "").strip()
 
     def px(self, v):
         return int(round(v * self.s))
@@ -733,16 +845,24 @@ class App:
         self._icon(head, "\ue72c", self.refresh_all).pack(side="right", padx=(0, self.px(6)))
         self._paint_pin()
         tk.Frame(r, bg=BG, width=self.px(310), height=1).pack()
+        self.body = tk.Frame(r, bg=BG)
+        self.body.pack(fill="x")
+        self._rebuild_cards()
+        tk.Frame(r, bg=BG, height=self.px(4)).pack()
+        self.render_all()
+
+    def _rebuild_cards(self):
+        for w in self.body.winfo_children():
+            w.destroy()
         self.cards = []
+        pad = self.px(14)
         for i in range(len(self.accounts)):
-            tk.Frame(r, bg=BORDER, height=1).pack(fill="x", padx=pad)
-            c = tk.Frame(r, bg=CARD)
+            tk.Frame(self.body, bg=BORDER, height=1).pack(fill="x", padx=pad)
+            c = tk.Frame(self.body, bg=CARD)
             c.pack(fill="x", padx=pad, pady=self.px(4))
             c.bind("<Enter>", lambda e, i=i: self._hover(i))
             c.bind("<Leave>", lambda e, i=i: self._unhover(i))
             self.cards.append(c)
-        tk.Frame(r, bg=BG, height=self.px(4)).pack()
-        self.render_all()
 
     def _icon(self, parent, glyph, cmd):
         return tk.Button(parent, text=glyph, command=cmd, font=F_ICON, bg=BG, fg=MUTED, activebackground=BG,
@@ -763,24 +883,95 @@ class App:
         self._header()
 
     def _unhover(self, i):
+        if i >= len(self.cards):
+            self.hover = None
+            self._header()
+            return
         w = self.root.winfo_containing(*self.root.winfo_pointerxy())
         if self.hover == i and not (w and str(w).startswith(str(self.cards[i]))):
             self.hover = None
             self._header()
 
-    def _button(self, parent, text, cmd, primary=True, state="normal"):
-        bg, fg, abg = (TEXT, BG, "#d4d4d8") if primary else ("#26262b", TEXT, "#35353b")
+    def _button(self, parent, text, cmd, primary=True, state="normal", danger=False):
+        if danger:
+            bg, fg, abg = RED, TEXT, "#e04c45"
+        elif primary:
+            bg, fg, abg = TEXT, BG, "#d4d4d8"
+        else:
+            bg, fg, abg = "#26262b", TEXT, "#35353b"
         return tk.Button(parent, text=text, command=cmd, font=F_SMALL, bg=bg, fg=fg, activebackground=abg,
                          activeforeground=fg, relief="flat", bd=0, padx=self.px(9), pady=self.px(2),
                          cursor="hand2", state=state, disabledforeground="#77777f")
 
+    def ask_remove(self, i):
+        if 0 <= i < len(self.accounts):
+            self.confirm_remove = self._token_at(i)
+            self.confirm_error = ""
+            self.render_all()
+
+    def cancel_remove(self):
+        if self.confirm_remove is not None or self.confirm_error:
+            self.confirm_remove = None
+            self.confirm_error = ""
+            self.render_all()
+
+    def remove_account(self, idx):
+        if not (0 <= idx < len(self.accounts)):
+            return False
+        tokens = self._ensure_tokens()
+        acc, token = self.accounts[idx], tokens[idx]
+        try:
+            remove_account_from_config(acc, getattr(self, "accounts_path", ACCOUNTS_FILE), index=idx)
+        except (OSError, ValueError):
+            self.confirm_remove = token
+            self.confirm_error = "Không lưu được accounts.json."
+            self.render_all()
+            return False
+        if self.login and (self.login.token == token or (self.login.token is None and self.login.idx == idx)):
+            lg = self.login
+            self.login = None
+            lg.cancelled = True
+            if lg.timer:
+                lg.timer.cancel()
+            threading.Thread(target=kill_tree, args=(lg.proc,), daemon=True).start()
+        del self.accounts[idx]
+        del tokens[idx]
+        shift_map = lambda d: {(k - 1 if k > idx else k): v for k, v in d.items() if k != idx}
+        shift_set = lambda s: {(k - 1 if k > idx else k) for k in s if k != idx}
+        self.results = shift_map(self.results)
+        self.good = shift_map(self.good)
+        self.notes = shift_map(self.notes)
+        self.was_in = shift_map(self.was_in)
+        self.dups = shift_map(self.dups)
+        self._emails = shift_map(getattr(self, "_emails", {}))
+        self.busy = shift_set(self.busy)
+        self.pending = shift_set(self.pending)
+        if self.login:
+            self.login.idx = self._index_of(self.login.token) if self.login.token is not None else (
+                self.login.idx - 1 if self.login.idx > idx else self.login.idx
+            )
+        if self.confirm_remove == token:
+            self.confirm_remove = None
+        self.confirm_error = ""
+        if self.hover is not None:
+            if self.hover == idx:
+                self.hover = None
+            elif self.hover > idx:
+                self.hover -= 1
+        if not self.pending and self.accounts and self.results and self.updated is None:
+            self.updated = time.time()
+        self._after_remove()
+        return True
+
+    def _after_remove(self):
+        self._rebuild_cards()
+        self.render_all()
+        self._header()
+
     # ----- rendering -----
 
     def render_all(self):
-        emails = {}
-        for i in range(len(self.accounts)):
-            res, good = self.results.get(i), self.good.get(i)
-            emails[i] = (res and res.email) or (good and good.email) or ""
+        emails = {i: self.account_email(i) for i in range(len(self.accounts))}
         self.dups = find_duplicates(self.accounts, emails)
         self._emails = emails
         for i in range(len(self.accounts)):
@@ -831,10 +1022,34 @@ class App:
         for w in card.winfo_children():
             w.destroy()
         acc, res, good = self.accounts[i], self.results.get(i), self.good.get(i)
+        email = self.account_email(i)
+        email_line = email or "Chưa rõ email"
+        if self.confirm_remove is not None and self.confirm_remove == self._token_at(i):
+            box = tk.Frame(card, bg=CARD)
+            box.pack(fill="x", pady=self.px(4))
+            tk.Label(box, text=f"Xóa {acc['name']} khỏi danh sách?", font=F_NAME, bg=CARD, fg=TEXT,
+                     bd=0, pady=0).pack(anchor="w")
+            tk.Label(box, text=f"{email_line} · Chỉ gỡ khỏi accounts.json, không đăng xuất.",
+                     font=F_SMALL, bg=CARD, fg=MUTED, bd=0, pady=0).pack(anchor="w", pady=(self.px(2), 0))
+            if self.confirm_error:
+                tk.Label(box, text=self.confirm_error, font=F_SMALL, bg=CARD, fg=RED,
+                         bd=0, pady=0).pack(anchor="w", pady=(self.px(2), 0))
+            btns = tk.Frame(box, bg=CARD)
+            btns.pack(anchor="e", pady=(self.px(6), 0))
+            self._button(btns, "Xóa", lambda i=i: self.remove_account(i), danger=True).pack(side="left", padx=(0, self.px(6)))
+            self._button(btns, "Hủy", self.cancel_remove, primary=False).pack(side="left")
+            return
+        meta = tk.Frame(card, bg=CARD)
+        meta.pack(fill="x", pady=(self.px(2), 0))
+        tk.Label(meta, text=email_line, font=F_SMALL, bg=CARD, fg=MUTED, bd=0, pady=0).pack(side="left")
+        tk.Button(meta, text="Xóa", command=lambda i=i: self.ask_remove(i), font=F_SMALL, bg=CARD, fg=MUTED,
+                  activebackground=CARD, activeforeground=RED, relief="flat", bd=0, highlightthickness=0,
+                  cursor="hand2", padx=self.px(2), pady=0).pack(side="right")
         kind = self._kind(acc, "")
         lg = self.login if self.login and self.login.idx == i else None
         if lg:
-            right = self._row(card, self._ring(0, GREY, kind, dashed=True), acc["name"], "", "Đang chờ đăng nhập…")
+            sub = f"Đăng nhập bằng {email}" if email else "Đang chờ đăng nhập…"
+            right = self._row(card, self._ring(0, GREY, kind, dashed=True), acc["name"], "", sub)
             b = self._button(right, "Chép link", None, primary=False, state="normal" if lg.url else "disabled")
             b.configure(command=lambda b=b: self.copy_link(b))
             b.pack(side="left", padx=(0, self.px(5)))
@@ -848,7 +1063,7 @@ class App:
         elif res.state == "out":
             right = self._row(card, self._ring(0, GREY, kind, GREY, True), acc["name"], "",
                               self.notes.get(i) or "Bị đăng xuất", RED)
-            self._button(right, "Đăng nhập", lambda: self.start_login(i),
+            self._button(right, "Đăng nhập", lambda i=i: self.start_login(i),
                          state="disabled" if self.login else "normal").pack()
         elif good:
             self._quota_rows(card, acc, good.limits, False, f"Chưa đọc được, số lúc {fmt_clock(good.at)}", MUTED)
@@ -860,15 +1075,15 @@ class App:
     def refresh_all(self):
         if not self.accounts:
             return
-        self.jobs.put("tools")
+        self.jobs.put(("tools", {a["type"] for a in self.accounts}))
         for i in range(len(self.accounts)):
             self.refresh_one(i)
         self._header()
 
     def refresh_one(self, i):
-        if i not in self.pending:
+        if i not in self.pending and 0 <= i < len(self.accounts):
             self.pending.add(i)
-            self.jobs.put(i)
+            self.jobs.put(("check", self._token_at(i), dict(self.accounts[i])))
 
     def _auto(self):
         self.refresh_all()
@@ -877,21 +1092,24 @@ class App:
     def _worker(self):            # background thread: no tkinter here
         while True:
             job = self.jobs.get()
-            if job == "tools":
-                if not self.tools or not all(self.tools.values()):
+            if job[0] == "tools":
+                types = job[1]
+                need = (("codex",) if "gpt" in types else ()) + (("agy",) if "agy" in types else ())
+                if not self.tools or any(not self.tools.get(k) for k in need):
                     try:
-                        types = {a["type"] for a in self.accounts}
-                        self.tools = {}
-                        if "gpt" in types:
-                            self.tools["codex"] = find_codex()
-                        if "agy" in types:
-                            self.tools["agy"] = find_agy()
+                        tools = dict(self.tools or {})
+                        if "gpt" in types and not tools.get("codex"):
+                            tools["codex"] = find_codex()
+                        if "agy" in types and not tools.get("agy"):
+                            tools["agy"] = find_agy()
+                        self.tools = tools
                     except Exception:
-                        self.tools = {}
+                        self.tools = self.tools or {}
                 continue
-            self.out.put(("busy", job))
-            res = check_account(self.accounts[job], self.tools or {}, include_email=self.include_email)
-            self.out.put(("result", job, res))
+            _, token, acc = job
+            self.out.put(("busy", token))
+            res = check_account(acc, self.tools or {}, include_email=self.include_email)
+            self.out.put(("result", token, res))
 
     def _poll(self):
         try:
@@ -908,13 +1126,21 @@ class App:
     def _handle(self, msg):
         kind = msg[0]
         if kind == "busy":
-            self.busy.add(msg[1])
-            self.render(msg[1])
+            i = self._index_of(msg[1])
+            if i is None:
+                return
+            self.busy.add(i)
+            self.render(i)
         elif kind == "result":
-            i, res = msg[1], msg[2]
+            token, res = msg[1], msg[2]
+            i = self._index_of(token)
+            if i is None:
+                return
             self.busy.discard(i)
             self.pending.discard(i)
             self.results[i] = res
+            if res.email:
+                remember_email(self.settings, self.accounts[i], res.email, getattr(self, "settings_path", SETTINGS_FILE))
             if res.state == "ok":
                 self.good[i] = res
                 self.notes.pop(i, None)
@@ -930,10 +1156,14 @@ class App:
         elif kind == "url":
             lg = msg[1]
             if lg is self.login:
+                i = self._index_of(lg.token) if lg.token is not None else lg.idx
+                if i is None or not (0 <= i < len(self.accounts)):
+                    return
+                lg.idx = i
                 old = lg.url
                 lg.url = better_url(lg.url, msg[2])
                 if lg.url != old:
-                    self.render(lg.idx)
+                    self.render(i)
         elif kind == "login_done":
             self._login_done(msg[1], msg[2])
 
@@ -941,6 +1171,8 @@ class App:
         email = self._emails.get(self.hover) if self.hover is not None else ""
         if email:
             self.lbl_time.config(text=email)
+        elif not self.accounts:
+            self.lbl_time.config(text="Chưa có tài khoản. Xem accounts.json")
         elif self.pending:
             self.lbl_time.config(text="Đang đọc…")
         elif self.updated:
@@ -961,7 +1193,7 @@ class App:
     # ----- login -----
 
     def start_login(self, i):
-        if self.login:
+        if self.login or not (0 <= i < len(self.accounts)):
             return
         acc = self.accounts[i]
         exe = (self.tools or {}).get("codex" if acc["type"] == "gpt" else "agy")
@@ -977,7 +1209,7 @@ class App:
             self.notes[i] = "Không mở được lệnh đăng nhập."
             self.render(i)
             return
-        lg = Login(i, p)
+        lg = Login(i, p, self._token_at(i))
 
         def on_timeout():
             lg.timed_out = True
@@ -1009,7 +1241,10 @@ class App:
         if lg is not self.login:
             return
         self.login = None
-        i = lg.idx
+        i = self._index_of(lg.token) if lg.token is not None else lg.idx
+        if i is None or not (0 <= i < len(self.accounts)):
+            self.render_all()
+            return
         if lg.cancelled:
             pass
         elif lg.timed_out:
@@ -1039,7 +1274,7 @@ class App:
     def _toggle_top(self):
         self.root.attributes("-topmost", self.topmost.get())
         self.settings["topmost"] = self.topmost.get()
-        save_settings(self.settings)
+        save_settings(self.settings, getattr(self, "settings_path", SETTINGS_FILE))
 
     def _moved(self, event):
         if event.widget is self.root:
@@ -1057,7 +1292,7 @@ class App:
                 x, y = int(m.group(1)), int(m.group(2))
                 if (x, y) != (self.settings.get("x"), self.settings.get("y")):
                     self.settings.update(x=x, y=y)
-                    save_settings(self.settings)
+                    save_settings(self.settings, getattr(self, "settings_path", SETTINGS_FILE))
         except tk.TclError:
             pass
 
@@ -1066,7 +1301,7 @@ class App:
             kill_tree(self.login.proc)
         self._save_pos()
         self.settings["topmost"] = self.topmost.get()
-        save_settings(self.settings)
+        save_settings(self.settings, getattr(self, "settings_path", SETTINGS_FILE))
         self.root.destroy()
 
 

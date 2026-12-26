@@ -201,11 +201,9 @@ class Layer:
 
 
 class Mini(q.App):
-    include_email = False
-
-    def __init__(self, root, accounts, settings, attach="both"):
+    def __init__(self, root, accounts, settings, attach="both", **kw):
         self.attach = attach
-        super().__init__(root, accounts, settings)
+        super().__init__(root, accounts, settings, **kw)
 
     def _build(self):
         self.root.withdraw()
@@ -222,6 +220,8 @@ class Mini(q.App):
         self.target = self.hover = self.drag = self.anchor = self.btn = None
         self.open = self.over_pet = self.blink = self.mouse = False
         self.copied, self.card, self.was_front = 0, None, False
+        self.confirm_remove, self.confirm_error = None, ""
+        self.btn_remove = self.btn_confirm_yes = self.btn_confirm_no = None
         self.app = self.last_fg = None
         self.next_scan = 0
         self.menu = tk.Menu(self.root, tearoff=0)
@@ -339,8 +339,11 @@ class Mini(q.App):
             elif h == self.pop.h and self.open:
                 if kind == "down":
                     self._pick(x, y)
-                elif kind == "right" and self.login:
-                    self.cancel_login()
+                elif kind == "right":
+                    if getattr(self, "confirm_remove", None) is not None:
+                        self.cancel_remove()
+                    elif self.login:
+                        self.cancel_login()
         d = self.drag
         if not d:
             return
@@ -378,6 +381,7 @@ class Mini(q.App):
 
     def _toggle(self, on):
         self.open, self.hover = on, None
+        self.confirm_remove, self.confirm_error = None, ""
         if on:
             if self.accounts and not any(r.state == "ok" for r in self.results.values()):
                 self.hover = 0
@@ -479,20 +483,23 @@ class Mini(q.App):
     def detail(self, i, kind, limits):
         """(title, [(label, value, note, colour)] or a sentence)"""
         acc, res = self.accounts[i], self.results.get(i)
+        email = self.account_email(i)
+        email_line = email or "Chưa rõ email"
         title = acc["name"] + ({"gemini": " · Gemini", "claude": " · Claude/GPT"}[kind] if acc["type"] == "agy" else "")
         if self.login and self.login.idx == i:
+            hint = f"Đăng nhập bằng {email}" if email else "Chưa rõ email"
             if time.time() < self.copied:
-                return title, ["Đã chép link, dán vào trình duyệt", "Chuột phải để hủy"]
-            return title, ["Đang chờ đăng nhập…", "Bấm đây để chép link"]
+                return title, [hint, "Đã chép link, dán vào trình duyệt", "Chuột phải để hủy"]
+            return title, [hint, "Đang chờ đăng nhập…", "Bấm đây để chép link"]
         if i in self.notes:
-            return title, [self.notes[i], "Bấm đây để đăng nhập"]
+            return title, [email_line, self.notes[i], "Bấm đây để đăng nhập"]
         if res and res.state == "out":
-            return title, ["Chưa đăng nhập", "Bấm đây để đăng nhập"]
+            return title, [email_line, "Chưa đăng nhập", "Bấm đây để đăng nhập"]
         if not limits:
             if i in self.pending:
-                return title, ["Đang đọc…"]
-            return title, [res.reason if res and res.reason else "Chưa đọc được, sẽ thử lại"]
-        rows = []
+                return title, [email_line, "Đang đọc…"]
+            return title, [email_line, res.reason if res and res.reason else "Chưa đọc được, sẽ thử lại"]
+        rows = [email_line]
         for name, lim in zip(("5 giờ", "Tuần"), self.split(limits)):
             if lim:
                 note = f"{q.fmt_clock(lim.reset)}" if lim.reset else ""
@@ -502,22 +509,45 @@ class Mini(q.App):
             title += " (số cũ)"
         return title, rows
 
+    def confirm_detail(self, i):
+        acc = self.accounts[i]
+        email_line = self.account_email(i) or "Chưa rõ email"
+        rows = [email_line, "Chỉ gỡ khỏi accounts.json, không đăng xuất"]
+        if getattr(self, "confirm_error", ""):
+            rows.append(self.confirm_error)
+        return f"Xóa {acc['name']}?", rows
+
     def paint_pop(self):
         n = self.n
         cells, xs, cw = self.layout()
+        if self.hover is not None and self.hover >= len(cells):
+            self.hover = None
         if not cells:
             message = "Chưa có tài khoản. Xem accounts.json"
             cw = int(self.f_text.getlength(message)) + n(24)
         pad, ph, gap = n(12), n(44), n(7)
         info = None
+        confirming = False
+        size = lambda t, f: int(f.getlength(t))
+        rm_w, rm_h = size("Xóa", self.f_tiny) + n(12), n(18)
+        yes_w = max(n(46), size("Xóa", self.f_bold) + n(18))
+        no_w = max(n(46), size("Hủy", self.f_text) + n(18))
+        btn_h, btn_gap = n(22), n(8)
         if self.hover is not None and self.hover < len(cells):
-            title, rows = self.detail(*cells[self.hover])
-            rows = [r for r in rows if r]
-            size = lambda t, f: int(f.getlength(t))
-            iw = size(title, self.f_bold)
-            for r in rows:
-                iw = max(iw, size(r, self.f_text) if isinstance(r, str) else n(78) + (size(r[2], self.f_text) + n(12) if r[2] else 0))
-            info = (iw + n(24), n(30) + n(17) * len(rows))
+            idx = cells[self.hover][0]
+            confirming = (getattr(self, "confirm_remove", None) is not None
+                          and self.confirm_remove == self._token_at(idx))
+            if confirming:
+                title, rows = self.confirm_detail(idx)
+                iw = max(size(title, self.f_bold), yes_w + btn_gap + no_w, *(size(r, self.f_text) for r in rows))
+                info = (iw + n(24), n(30) + n(17) * len(rows) + n(30))
+            else:
+                title, rows = self.detail(*cells[self.hover])
+                rows = [r for r in rows if r]
+                iw = size(title, self.f_bold) + n(12) + rm_w
+                for r in rows:
+                    iw = max(iw, size(r, self.f_text) if isinstance(r, str) else n(78) + (size(r[2], self.f_text) + n(12) if r[2] else 0))
+                info = (iw + n(24), n(30) + n(17) * len(rows))
         room = (info[1] + gap) if info else 0
         W, H = max(cw, info[0] if info else 0) + 2 * pad, ph + room + 2 * pad
         base = pad + room
@@ -537,13 +567,28 @@ class Mini(q.App):
         if info:
             cx, cy, r = (pad + xs[self.hover]) * 2, (base + ph // 2) * 2, n(19) * 2
             bg.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#f7efe9")
+            a, b, c, d, _ = cards[1]
+            if confirming:
+                by2 = d - n(10)
+                by1 = by2 - btn_h
+                yx1, yx2 = a + n(12), a + n(12) + yes_w
+                nx1, nx2 = yx2 + btn_gap, yx2 + btn_gap + no_w
+                bg.rounded_rectangle((yx1 * 2, by1 * 2, yx2 * 2 - 1, by2 * 2 - 1), n(5) * 2, fill=RED)
+                bg.rounded_rectangle((nx1 * 2, by1 * 2, nx2 * 2 - 1, by2 * 2 - 1), n(5) * 2, fill="white", outline=EDGE, width=2)
+            else:
+                rx2 = c - n(10)
+                rx1 = rx2 - rm_w
+                ry1 = b + n(6)
+                ry2 = ry1 + rm_h
+                bg.rounded_rectangle((rx1 * 2, ry1 * 2, rx2 * 2 - 1, ry2 * 2 - 1), n(5) * 2,
+                                     fill="#fff6f5", outline="#f3c9c6", width=2)
         img = big.resize((W, H), Image.LANCZOS)
         g = ImageDraw.Draw(img)
         if not cells:
             g.text((pad + n(12), base + ph // 2), message, SUB, self.f_text, "lm")
         for k, ((i, kind, limits), x) in enumerate(zip(cells, xs)):
             img.alpha_composite(self._ring(i, kind, limits, False), (pad + x - n(15), base + (ph - n(30)) // 2))
-        self.card = None
+        self.card = self.btn_remove = self.btn_confirm_yes = self.btn_confirm_no = None
         if info:
             a, b, c, d, _ = cards[1]
             self.card = (a, b, c, d)
@@ -556,6 +601,22 @@ class Mini(q.App):
                     g.text((a + n(12), y), r[0], SUB, self.f_text, "lm")
                     g.text((a + n(90), y), r[1], r[3], self.f_bold, "rm")
                     g.text((c - n(12), y), r[2], SUB, self.f_text, "rm")
+            if confirming:
+                by2 = d - n(10)
+                by1 = by2 - btn_h
+                yx1, yx2 = a + n(12), a + n(12) + yes_w
+                nx1, nx2 = yx2 + btn_gap, yx2 + btn_gap + no_w
+                self.btn_confirm_yes = (yx1, by1, yx2, by2)
+                self.btn_confirm_no = (nx1, by1, nx2, by2)
+                g.text(((yx1 + yx2) // 2, (by1 + by2) // 2), "Xóa", "white", self.f_bold, "mm")
+                g.text(((nx1 + nx2) // 2, (by1 + by2) // 2), "Hủy", INK, self.f_text, "mm")
+            else:
+                rx2 = c - n(10)
+                rx1 = rx2 - rm_w
+                ry1 = b + n(6)
+                ry2 = ry1 + rm_h
+                self.btn_remove = (rx1, ry1, rx2, ry2)
+                g.text(((rx1 + rx2) // 2, (ry1 + ry2) // 2), "Xóa", RED, self.f_tiny, "mm")
         ax, ay, aw, ah = self.anchor
         px, py = self._pet_xy()
         # the pill keeps its place when the detail card is wider than it
@@ -574,23 +635,40 @@ class Mini(q.App):
 
     # ----- popup mouse -----
 
+    @staticmethod
+    def _hit(box, x, y):
+        return bool(box and box[0] <= x < box[2] and box[1] <= y < box[3])
+
     def _pick(self, x, y):
         x, y = x - self.pop.box[0], y - self.pop.box[1]
         n, cells = self.n, self.cells()
-        c = self.card
-        if c and c[0] <= x < c[2] and c[1] <= y < c[3]:
+        if self.hover is not None and self.hover < len(cells):
             i = cells[self.hover][0]
-            res = self.results.get(i)
-            if self.login:
-                if self.login.idx == i:
-                    self.copy_link(None)
-            elif i in self.notes or (res and res.state == "out"):
-                self.start_login(i)
-            return
+            if getattr(self, "confirm_remove", None) == self._token_at(i):
+                if self._hit(self.btn_confirm_yes, x, y):
+                    self.remove_account(i)
+                    return
+                if self._hit(self.btn_confirm_no, x, y):
+                    self.cancel_remove()
+                    return
+                if self._hit(self.card, x, y):
+                    return
+            elif self._hit(self.btn_remove, x, y):
+                self.ask_remove(i)
+                return
+            elif self._hit(self.card, x, y):
+                res = self.results.get(i)
+                if self.login:
+                    if self.login.idx == i:
+                        self.copy_link(None)
+                elif i in self.notes or (res and res.state == "out"):
+                    self.start_login(i)
+                return
         if y >= self.pop.box[3] - n(12) - n(44):
             _, xs, _ = self.layout()
             k = next((k for k, cx in enumerate(xs) if abs(x - n(12) - cx) <= n(18)), None)
             if k is not None:
+                self.confirm_remove, self.confirm_error = None, ""
                 self.hover = None if k == self.hover else k
                 self.paint_pop()
 
@@ -609,6 +687,9 @@ class Mini(q.App):
         self.paint()
 
     def render_all(self):
+        self.paint()
+
+    def _after_remove(self):
         self.paint()
 
     def _header(self):

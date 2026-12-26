@@ -55,10 +55,11 @@ Lần đầu chạy, popup tìm thư mục `~/.codex` và lệnh `agy`, rồi t�
 - Đặt `attach` là `both` (mặc định, gồm cả ba ứng dụng), `claude`, `chatgpt` hoặc `agy`.
 - Thêm một dòng trong danh sách `accounts` cho mỗi hồ sơ đã đăng nhập. Đặt `name` tùy ý. Với `gpt`, `home` là thư mục Codex, ví dụ `~/.codex`. Với `agy`, để trống cho hồ sơ mặc định hoặc ghi thư mục người dùng của hồ sơ riêng.
 - Chỉ điền đường dẫn, đừng dán thông tin đăng nhập. Tắt rồi mở lại cua để áp dụng.
+- Để bỏ một tài khoản, mở thẻ chi tiết rồi bấm **Xóa** và xác nhận; thao tác chỉ gỡ mục khỏi `popup/accounts.json`, không đăng xuất hay xóa thư mục đăng nhập.
 
 ## Dữ liệu và kết nối
 
-Popup đọc cấu hình, vị trí cua và kết quả từ CLI. Mỗi 10 phút, nó nhờ CLI kiểm tra đăng nhập và hỏi hạn mức qua `codex app-server` (`account/rateLimits/read`) hoặc `agy usage`. Chính CLI dùng thông tin đăng nhập lưu trên máy. Nếu bạn bấm đăng nhập, popup mở lệnh đăng nhập của CLI tương ứng.
+Popup đọc cấu hình, vị trí cua và kết quả từ CLI. Mỗi 10 phút, nó nhờ CLI kiểm tra đăng nhập và hỏi hạn mức qua `codex app-server` (`account/rateLimits/read`, `account/read`) hoặc `agy usage`. Email gần nhất của từng tài khoản được lưu cục bộ trong `popup/settings.json` (tệp bị bỏ qua khỏi Git) để vẫn hiện khi bị đăng xuất. Chính CLI dùng thông tin đăng nhập lưu trên máy. Nếu bạn bấm đăng nhập, popup mở lệnh đăng nhập của CLI tương ứng.
 
 Mã trong kho không kết nối trực tiếp đến máy chủ nào và không tự gửi tệp đăng nhập đi đâu. CLI quyết định các máy chủ sẽ liên hệ. Chỉ xem mã ở đây thì không thể xác nhận danh sách tên miền hay lưu lượng khác của CLI.
 
