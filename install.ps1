@@ -6,6 +6,7 @@ param(
     [string]$HomeDir
 )
 $ErrorActionPreference = 'Stop'
+$MinCodexVersion = [version]'0.180.0'
 if ($Popup -and $NoPopup) { throw 'Cannot combine -Popup and -NoPopup.' }
 $isolated = $PSBoundParameters.ContainsKey('HomeDir')
 if (-not $isolated) { $HomeDir = $HOME }
@@ -165,6 +166,31 @@ foreach ($t in $targets) {
 
 if (!$state.claude -and !$state.codex -and !$state.agy) {
     Write-Host 'No skill installed. Check your Claude Code, Codex or Antigravity setup.'
+}
+$codexCmd = Get-Command codex -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($codexCmd) {
+    $codexExe = $codexCmd.Source
+    if ([IO.Path]::GetExtension($codexExe) -ne '.exe') {
+        $npmOpenAi = Join-Path (Split-Path -Parent $codexExe) 'node_modules\@openai'
+        if (Test-Path -LiteralPath $npmOpenAi -PathType Container) {
+            $native = Get-ChildItem -LiteralPath $npmOpenAi -Directory -Filter 'codex*' -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter 'codex.exe' -ErrorAction SilentlyContinue } |
+                Select-Object -First 1
+            if ($native) { $codexExe = $native.FullName }
+        }
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $verOut = (& $codexExe --version 2>&1 | Out-String)
+    } catch {
+        $verOut = ''
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($verOut -match '(\d+\.\d+\.\d+)' -and ([version]$Matches[1] -lt $MinCodexVersion)) {
+        Write-Warning "codex $($Matches[1]) is older than $MinCodexVersion. Update with: npm install -g @openai/codex@latest"
+    }
 }
 if ($installPopup) {
     $newStartup = !(Test-Path -LiteralPath $startup)

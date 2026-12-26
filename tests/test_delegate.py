@@ -27,6 +27,19 @@ def make_run_args(root, brief_file, **overrides):
     return argparse.Namespace(**defaults)
 
 
+def isolate_home_env(testcase, home, extra=None):
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    updates = {"HOME": str(home), "USERPROFILE": str(home)}
+    if extra:
+        updates.update(extra)
+    env = mock.patch.dict(os.environ, updates)
+    env.start()
+    testcase.addCleanup(env.stop)
+    os.environ.pop("SAI_VAT_WORKER", None)
+    os.environ.pop("CODEX_HOME", None)
+
+
 def fake_worker_cmd(py_code):
     def _command(a, prompt, root, rundir):
         return [sys.executable, "-c", py_code], None
@@ -43,12 +56,9 @@ class CodexBoundaryTests(unittest.TestCase):
         self.work.mkdir(parents=True)
         self.brief = self.home / "brief.md"
         self.brief.write_text("test", encoding="utf-8")
-        env = mock.patch.dict(os.environ, {
-            "HOME": str(self.home), "USERPROFILE": str(self.home),
+        isolate_home_env(self, self.home, {
             "LOCALAPPDATA": str(self.home / "Local"), "APPDATA": str(self.base / "Roaming"),
         })
-        env.start()
-        self.addCleanup(env.stop)
         os.environ.pop("CODEX_THREAD_ID", None)
         script = self.home / ".codex/skills/sai-vat/scripts/delegate.py"
         script.parent.mkdir(parents=True)
@@ -178,6 +188,8 @@ class DelegateHardeningTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+        self.home = self.base / "home"
+        isolate_home_env(self, self.home)
         self.runs = self.base / "runs"
         self.runs.mkdir()
         self.work = self.base / "work"
@@ -380,6 +392,11 @@ class DelegateHardeningTests(unittest.TestCase):
 
 
 class RedactTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        isolate_home_env(self, Path(self.tmp.name) / "home")
+
     def test_secret_values_are_masked(self):
         with tempfile.TemporaryDirectory() as root:
             with open(os.path.join(root, ".env"), "w", encoding="utf-8") as fh:
@@ -394,6 +411,8 @@ class FallbackAndSelectionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+        self.home = self.base / "home"
+        isolate_home_env(self, self.home)
         self.runs = self.base / "runs"
         self.runs.mkdir()
         self.work = self.base / "work"
@@ -622,6 +641,11 @@ class FallbackAndSelectionTests(unittest.TestCase):
 
 
 class TestRealRejectionMessage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        isolate_home_env(self, Path(self.tmp.name) / "home")
+
     def test_codex_unsupported_model_is_a_rejection(self):
         out = '{"type": "turn.failed"}'
         text = "The 'x' model is not supported when using Codex with a ChatGPT account."
@@ -635,6 +659,8 @@ class TestAgyMainAndNoRecursion(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+        self.home = self.base / "home"
+        isolate_home_env(self, self.home)
         self.runs = self.base / "runs"
         self.runs.mkdir()
         self.work = self.base / "work"
@@ -717,12 +743,564 @@ class TestAgyMainAndNoRecursion(unittest.TestCase):
         import subprocess
         env = os.environ.copy()
         env["SAI_VAT_WORKER"] = "1"
+        env["HOME"] = str(self.home)
+        env["USERPROFILE"] = str(self.home)
         p = subprocess.run(
             [sys.executable, "-B", str(SCRIPTS_DIR / "delegate.py"), "run", "--main", "agy", "--dir", str(self.work)],
             input="brief", text=True, capture_output=True, env=env,
         )
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("SAI_VAT_WORKER", p.stderr)
+
+
+class ConfigLockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.home = self.base / "home"
+        isolate_home_env(self, self.home)
+        self.runs = self.base / "runs"
+        self.runs.mkdir()
+        self.work = self.base / "work"
+        self.work.mkdir()
+        self.brief = self.base / "brief.md"
+        self.brief.write_text("do the task", encoding="utf-8")
+        p = mock.patch.object(delegate, "RUNS", str(self.runs))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write_config(self, obj):
+        cfg = self.home / ".sai-vat" / "config.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(obj, str):
+            cfg.write_text(obj, encoding="utf-8")
+        else:
+            cfg.write_text(json.dumps(obj), encoding="utf-8")
+        return cfg
+
+    def test_config_replaces_levels_completely_and_never_adds_models(self):
+        self.write_config({
+            "levels": {
+                "easy": [["agy", "gemini-4-neon-high", None], ["gpt", "gpt-6.3-astra", "high"]],
+                "design": [["gpt", "gpt-6.3-astra", "high"]],
+                "hard": [["agy", "gemini-4-carbon-high", None]],
+            }
+        })
+        cfg = delegate.load_config()
+        self.assertEqual([c[:3] for c in delegate.candidates("easy", "claude", cfg)],
+                         [("agy", "gemini-4-neon-high", None), ("gpt", "gpt-6.3-astra", "high")])
+        # --main codex/agy never adds models from hard into design
+        self.assertEqual([c[:3] for c in delegate.candidates("design", "codex", cfg)],
+                         [("gpt", "gpt-6.3-astra", "high")])
+        self.assertEqual([c[:3] for c in delegate.candidates("design", "agy", cfg)],
+                         [("gpt", "gpt-6.3-astra", "high")])
+        # Unconfigured level has no candidates (never falls back to built-in LEVELS)
+        self.assertEqual(delegate.candidates("review", "claude", cfg), [])
+        # --skip and --agent never add models
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "sh", return_value=(0, "gemini-4-neon-high\tdesc\ngemini-4-carbon-high\tdesc")), \
+             mock.patch.object(delegate, "quota", return_value=({"agy": 90, "gpt": 90}, ["ok"])), \
+             redirect_stdout(io.StringIO()):
+            self.assertEqual(delegate.pick("easy", agent="gpt", main="claude"), ("gpt", "gpt-6.3-astra", "high"))
+            self.assertEqual(delegate.pick("easy", agent="agy", main="claude"), ("agy", "gemini-4-neon-high", None))
+            with self.assertRaises(SystemExit) as ctx:
+                delegate.pick("design", skip="gpt", main="codex")
+            self.assertEqual(ctx.exception.code, 3)
+            with self.assertRaises(SystemExit) as ctx2:
+                delegate.pick("design", agent="agy", main="claude")
+            self.assertEqual(ctx2.exception.code, 3)
+
+    def test_config_order_beats_host_and_omitted_effort_is_filled(self):
+        entries = [["agy", "gemini-4-neon-high", None], ["gpt", "gpt-6.3-astra", "high"]]
+        self.write_config({"levels": {"normal": entries, "hard": entries[::-1]}})
+        cfg = delegate.load_config()
+        for main in ("claude", "codex", "agy"):
+            self.assertEqual([c[0] for c in delegate.candidates("normal", main, cfg)], ["agy", "gpt"])
+            self.assertEqual([c[0] for c in delegate.candidates("hard", main, cfg)], ["gpt", "agy"])
+        seen = []
+
+        def capture(a, *args):
+            seen.append(a.effort)
+            return fake_worker_cmd("import json; print(json.dumps({'response': 'ok'}))")(a, *args)
+
+        with mock.patch.object(delegate, "command", side_effect=capture), \
+             mock.patch.object(delegate, "parse", return_value=("s", "ok", {}, [])), redirect_stdout(io.StringIO()):
+            delegate.run(make_run_args(self.work, self.brief, agent="gpt", model="gpt-6.3-astra",
+                                       effort=None, write=False))
+        self.assertEqual(seen, ["high"])
+
+    def test_config_refuses_disallowed_model_effort_and_continue(self):
+        self.write_config({
+            "levels": {
+                "easy": [["agy", "gemini-4-neon-high", None], ["gpt", "gpt-6.3-astra", "high"]],
+            }
+        })
+        w_ok = "import json; print(json.dumps({'conversation_id': 'c1', 'response': 'ok'}))"
+        # Disallowed model
+        with self.assertRaises(SystemExit) as ctx:
+            delegate.run(make_run_args(self.work, self.brief, agent="agy", model="gemini-4-hydrogen-medium", write=False))
+        msg = str(ctx.exception)
+        self.assertIn("gemini-4-neon-high", msg)
+        self.assertIn("gpt-6.3-astra", msg)
+        # Wrong effort for allowed model
+        for bad_effort in ("medium", "xhigh"):
+            with self.subTest(bad_effort=bad_effort), self.assertRaises(SystemExit) as ctx:
+                delegate.run(make_run_args(self.work, self.brief, agent="gpt", model="gpt-6.3-astra",
+                                           effort=bad_effort, write=False))
+            self.assertIn("gpt-6.3-astra (effort=high)", str(ctx.exception))
+        # Non-null effort for null-effort agy model
+        with self.assertRaises(SystemExit) as ctx:
+            delegate.run(make_run_args(self.work, self.brief, agent="agy", model="gemini-4-neon-high",
+                                       effort="high", write=False))
+        self.assertIn("gemini-4-neon-high", str(ctx.exception))
+        # Wrong --effort with --level
+        with self.assertRaises(SystemExit) as ctx:
+            delegate.run(make_run_args(self.work, self.brief, level="easy", agent=None, model=None,
+                                       effort="low", write=False))
+        self.assertIn("gpt-6.3-astra", str(ctx.exception))
+        # Allowed model + exact effort succeeds
+        with mock.patch.object(delegate, "command", side_effect=fake_worker_cmd(w_ok)), redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                delegate.run(make_run_args(self.work, self.brief, agent="agy", model="gemini-4-neon-high",
+                                           effort=None, write=False)),
+                0,
+            )
+        # --continue with disallowed model or wrong effort is refused
+        for bad_meta in (
+            {"agent": "agy", "model": "gemini-4-hydrogen-medium", "effort": None},
+            {"agent": "gpt", "model": "gpt-6.3-astra", "effort": "low"},
+        ):
+            folder = self.runs / "old-run"
+            folder.mkdir(exist_ok=True)
+            meta = {"dir": str(self.work), "write": False, "session": "s1", "allow": [], "verify": []}
+            meta.update(bad_meta)
+            (folder / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            with self.subTest(bad_meta=bad_meta), self.assertRaises(SystemExit) as ctx:
+                delegate.run(make_run_args(self.work, self.brief, cont="old-run", agent=None, model=None, write=False))
+            self.assertIn("gemini-4-neon-high", str(ctx.exception))
+            self.assertIn("gpt-6.3-astra", str(ctx.exception))
+
+    def test_invalid_or_unreadable_config_refuses_without_fallback(self):
+        bad_configs = [
+            "{not valid json",
+            [],
+            {},
+            {"levels": {}},
+            {"levels": {"easy": []}},
+            {"levels": {"unknown": [["agy", "m", None]]}},
+            {"levels": {"easy": [["agy", "m"]]}},
+            {"levels": {"easy": [["bad", "m", None]]}},
+            {"levels": {"easy": [["agy", "", None]]}},
+            {"levels": {"easy": [["agy", "m", ""]]}},
+            {"levels": {"easy": [["agy", "m", None]]}, "extra": 1},
+            {"levels": {"easy": [["agy", "m", None]]}, "codex_homes": []},
+            {"levels": {"easy": [["agy", "m", None]]}, "codex_homes": "~/.codex"},
+        ]
+        for bad in bad_configs:
+            with self.subTest(bad=bad):
+                self.write_config(bad)
+                with self.assertRaisesRegex(SystemExit, "invalid"):
+                    delegate.run(make_run_args(self.work, self.brief, level="easy", agent=None, model=None, write=False))
+                with self.assertRaisesRegex(SystemExit, "invalid"):
+                    delegate.check()
+        # Unreadable config (directory instead of file)
+        cfg = self.home / ".sai-vat" / "config.json"
+        cfg.unlink()
+        cfg.mkdir()
+        with self.assertRaisesRegex(SystemExit, "invalid or unreadable"):
+            delegate.run(make_run_args(self.work, self.brief, level="easy", agent=None, model=None, write=False))
+
+    def test_sai_vat_dir_and_ancestors_refused_on_all_hosts(self):
+        cfg_dir = self.home / ".sai-vat"
+        sub = cfg_dir / "nested"
+        sub.mkdir(parents=True)
+        for bad_dir in (cfg_dir, sub, self.home, self.base, Path(self.home.anchor)):
+            with self.subTest(bad_dir=bad_dir), self.assertRaisesRegex(SystemExit, "protected --dir"):
+                delegate.run(make_run_args(bad_dir, self.brief, agent="agy", model="m", write=False))
+        # Symlink/junction into ~/.sai-vat is also refused
+        link = self.work / "link-cfg"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(cfg_dir)],
+                           check=True, capture_output=True)
+        else:
+            link.symlink_to(cfg_dir, target_is_directory=True)
+        with self.assertRaisesRegex(SystemExit, "protected --dir"):
+            delegate.work_dir(link)
+        # Sibling project folder is allowed
+        self.assertEqual(delegate.work_dir(self.work), os.path.abspath(str(self.work)))
+
+
+class CodexHomesAndLockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.home = self.base / "home"
+        isolate_home_env(self, self.home)
+        self.h1 = self.home / ".codex-nick2"
+        self.h2 = self.home / ".codex-nick3"
+        self.h1.mkdir(parents=True)
+        self.h2.mkdir(parents=True)
+        self.runs = self.base / "runs"
+        self.runs.mkdir()
+        self.work = self.base / "work"
+        self.work.mkdir()
+        self.brief = self.base / "brief.md"
+        self.brief.write_text("do the task", encoding="utf-8")
+        p = mock.patch.object(delegate, "RUNS", str(self.runs))
+        p.start()
+        self.addCleanup(p.stop)
+        cfg = self.home / ".sai-vat" / "config.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({
+            "levels": {
+                "hard": [["gpt", "gpt-6.3-astra", "high"], ["agy", "gemini-4-carbon-high", None]],
+                "design": [["gpt", "gpt-6.3-astra", "high"]],
+            },
+            "codex_homes": ["~/.codex-nick2", "~/.codex-nick3"],
+        }), encoding="utf-8")
+
+    def test_check_shows_quota_per_home_and_does_not_mutate_env(self):
+        seen_envs = []
+
+        def fake_sh(cmd, timeout=40, env=None):
+            if "login" in cmd:
+                seen_envs.append((cmd, env.get("CODEX_HOME") if env else None))
+                return 0, "logged in"
+            return 1, "not installed"
+
+        def fake_rpc(codex, method, params=None, timeout=25, env=None):
+            h = env.get("CODEX_HOME") if env else None
+            used = 95 if h == str(self.h1) else 20
+            return {"rateLimits": {"primary": {"usedPercent": used, "windowDurationMins": 300}}}
+
+        buf = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value=None), \
+             mock.patch.object(delegate, "find_codex", return_value=("/fake/codex", "0.180.0")), \
+             mock.patch.object(delegate, "sh", side_effect=fake_sh), \
+             mock.patch.object(delegate, "codex_rpc", side_effect=fake_rpc), \
+             redirect_stdout(buf):
+            rc = delegate.check()
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("gpt (.codex-nick2) 5h: 5% left", out)
+        self.assertIn("gpt (.codex-nick3) 5h: 80% left", out)
+        self.assertEqual([h for _, h in seen_envs], [str(self.h1), str(self.h2)])
+        self.assertNotIn("CODEX_HOME", os.environ)
+
+    def test_codex_homes_selects_first_with_enough_quota_saves_meta_and_reuses_on_continue(self):
+        worker = (
+            "import json, os\n"
+            "print(json.dumps({'thread_id': 'th-1', 'type': 'item.completed', 'item': {'type': 'file_change'}}))\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n"
+            "open(os.environ['OUT_FILE'], 'w').write(os.environ.get('CODEX_HOME', ''))\n"
+        )
+        seen_homes = []
+
+        def fake_cmd(a, prompt, root, rundir):
+            marker = os.path.join(rundir, "seen_home.txt")
+            code = (
+                "import json, os, pathlib\n"
+                f"pathlib.Path({marker!r}).write_text(os.environ.get('CODEX_HOME', ''), encoding='utf-8')\n"
+                f"pathlib.Path({os.path.join(rundir, 'result.md')!r}).write_text('ok', encoding='utf-8')\n"
+                "print(json.dumps({'thread_id': 'th-1', 'type': 'item.completed', 'item': {'type': 'cmd'}}))\n"
+                "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n"
+            )
+            seen_homes.append(marker)
+            return [sys.executable, "-c", code], None
+
+        left = {"gpt": [(str(self.h1), 5.0), (str(self.h2), 70.0)], "agy": 80.0}
+        buf = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "sh", return_value=(0, "gemini-4-carbon-high\tdesc")), \
+             mock.patch.object(delegate, "quota", return_value=(left, ["ok"])), \
+             mock.patch.object(delegate, "command", side_effect=fake_cmd), \
+             redirect_stdout(buf):
+            rc = delegate.run(make_run_args(self.work, self.brief, level="hard", agent=None, model=None, write=False))
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("SWITCH: gpt-6.3-astra (.codex-nick2) -> gpt-6.3-astra (.codex-nick3) (low quota)", out)
+        self.assertEqual(Path(seen_homes[0]).read_text(encoding="utf-8"), str(self.h2))
+        self.assertNotIn("CODEX_HOME", os.environ)
+        done_line = next(l for l in out.splitlines() if l.startswith("DONE "))
+        run_id = done_line.split()[1]
+        meta = json.loads((self.runs / run_id / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["codex_home"], str(self.h2))
+
+        # --continue reuses stored codex_home without re-picking
+        buf2 = io.StringIO()
+        with mock.patch.object(delegate, "quota", side_effect=AssertionError("must not re-pick")), \
+             mock.patch.object(delegate, "command", side_effect=fake_cmd), \
+             redirect_stdout(buf2):
+            rc2 = delegate.run(make_run_args(self.work, self.brief, cont=run_id, agent=None, model=None, write=False))
+        self.assertEqual(rc2, 0)
+        self.assertEqual(Path(seen_homes[1]).read_text(encoding="utf-8"), str(self.h2))
+
+    def test_gpt_lock_held_marks_gpt_busy_and_uses_next_candidate_or_exits_3(self):
+        held = delegate.try_lock_gpt()
+        self.assertIsNotNone(held)
+        try:
+            left = {"gpt": [(str(self.h1), 80.0)], "agy": 80.0}
+            w_ok = "import json; print(json.dumps({'conversation_id': 'c1', 'response': 'agy ok'}))"
+            buf = io.StringIO()
+            with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+                 mock.patch.object(delegate, "sh", return_value=(0, "gemini-4-carbon-high\tdesc")), \
+                 mock.patch.object(delegate, "quota", return_value=(left, ["ok"])), \
+                 mock.patch.object(delegate, "command", side_effect=fake_worker_cmd(w_ok)), \
+                 redirect_stdout(buf):
+                rc = delegate.run(make_run_args(self.work, self.brief, level="hard", agent=None, model=None, write=False))
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("SWITCH: gpt-6.3-astra -> gemini-4-carbon-high (gpt busy)", out)
+            self.assertIn("gemini-4-carbon-high", out)
+
+            # Design has only gpt -> exits 3 when gpt is busy
+            buf2 = io.StringIO()
+            with mock.patch.object(delegate, "find_agy", return_value=None), \
+                 mock.patch.object(delegate, "quota", return_value=(left, ["ok"])), \
+                 redirect_stdout(buf2), self.assertRaises(SystemExit) as ctx:
+                delegate.run(make_run_args(self.work, self.brief, level="design", agent=None, model=None, write=False))
+            self.assertEqual(ctx.exception.code, 3)
+            self.assertIn("busy", buf2.getvalue().lower())
+        finally:
+            delegate.unlock_file(held)
+        # Lock is available again after release
+        reacq = delegate.try_lock_gpt()
+        self.assertIsNotNone(reacq)
+        delegate.unlock_file(reacq)
+
+    def test_usage_limit_moves_to_next_home_then_next_model(self):
+        seen, env_files = [], []
+
+        def fake_cmd(a, prompt, root, rundir):
+            idx = len(seen)
+            seen.append((a.agent, a.model))
+            env_file = os.path.join(rundir, "codex_home.txt")
+            env_files.append(env_file)
+            record = f"import os, pathlib; pathlib.Path({env_file!r}).write_text(os.environ.get('CODEX_HOME', ''), encoding='utf-8')\n"
+            if idx < 2:
+                code = record + (
+                    "import json, sys\n"
+                    "print(json.dumps({'type': 'turn.failed', 'error': {'message': \"You've hit your usage limit\"}}))\n"
+                    "sys.exit(1)\n"
+                )
+            else:
+                code = record + "import json; print(json.dumps({'conversation_id': 'c3', 'response': 'agy succeeded'}))"
+            return [sys.executable, "-c", code], None
+
+        left = {"gpt": [(str(self.h1), 80.0), (str(self.h2), 80.0)], "agy": 80.0}
+        buf = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "sh", return_value=(0, "gemini-4-carbon-high\tdesc")), \
+             mock.patch.object(delegate, "quota", return_value=(left, ["ok"])), \
+             mock.patch.object(delegate, "command", side_effect=fake_cmd), \
+             redirect_stdout(buf):
+            rc = delegate.run(make_run_args(self.work, self.brief, level="hard", agent=None, model=None, write=False))
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [("gpt", "gpt-6.3-astra"), ("gpt", "gpt-6.3-astra"), ("agy", "gemini-4-carbon-high")])
+        self.assertEqual([Path(f).read_text(encoding="utf-8") for f in env_files], [str(self.h1), str(self.h2), ""])
+        out = buf.getvalue()
+        self.assertIn("FALLBACK: gpt-6.3-astra (.codex-nick2): usage limit -> gpt-6.3-astra (.codex-nick3)", out)
+        self.assertIn("FALLBACK: gpt-6.3-astra (.codex-nick3): usage limit -> gemini-4-carbon-high", out)
+        # Lock was released when switching to agy / finishing
+        reacq = delegate.try_lock_gpt()
+        self.assertIsNotNone(reacq)
+        delegate.unlock_file(reacq)
+
+    def test_usage_limit_does_not_fallback_if_files_changed(self):
+        seen = []
+
+        def fake_cmd(a, prompt, root, rundir):
+            seen.append((a.agent, a.model))
+            code = (
+                "import json, pathlib, sys\n"
+                "pathlib.Path('partial.txt').write_text('x\\n')\n"
+                "print(json.dumps({'type': 'turn.failed', 'error': {'message': \"You've hit your usage limit\"}}))\n"
+                "sys.exit(1)\n"
+            )
+            return [sys.executable, "-c", code], None
+
+        left = {"gpt": [(str(self.h1), 80.0), (str(self.h2), 80.0)], "agy": 80.0}
+        buf = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "sh", return_value=(0, "gemini-4-carbon-high\tdesc")), \
+             mock.patch.object(delegate, "quota", return_value=(left, ["ok"])), \
+             mock.patch.object(delegate, "command", side_effect=fake_cmd), \
+             redirect_stdout(buf):
+            rc = delegate.run(make_run_args(self.work, self.brief, level="hard", agent=None, model=None, write=True))
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("FALLBACK:", buf.getvalue())
+
+
+class CodexDiscoveryVersionAndNewModelsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.home = self.base / "home"
+        isolate_home_env(self, self.home, {"LOCALAPPDATA": str(self.base / "Local")})
+        self.runs = self.base / "runs"
+        self.runs.mkdir()
+        self.work = self.base / "work"
+        self.work.mkdir()
+        self.brief = self.base / "brief.md"
+        self.brief.write_text("do the task", encoding="utf-8")
+        p = mock.patch.object(delegate, "RUNS", str(self.runs))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_find_codex_ignores_vscode_and_desktop_and_prefers_npm_native_exe(self):
+        # Put newer codex.exe in VS Code and Desktop locations; PATH has no codex -> must return (None, "")
+        vsc = self.home / ".vscode/extensions/openai.chatgpt-9.9.9/bin/win32-x64/codex.exe"
+        vsc.parent.mkdir(parents=True)
+        vsc.write_bytes(b"fake")
+        desk = self.base / "Local/OpenAI/Codex/bin/codex.exe"
+        desk.parent.mkdir(parents=True)
+        desk.write_bytes(b"fake")
+        with mock.patch.object(delegate.shutil, "which", return_value=None), \
+             mock.patch.object(delegate, "sh") as sh_mock:
+            self.assertEqual(delegate.find_codex(), (None, ""))
+            sh_mock.assert_not_called()
+
+        # On Windows, npm .cmd shim prefers native codex.exe inside node_modules/@openai/codex...
+        npm_dir = self.base / "npm"
+        shim = npm_dir / "codex.cmd"
+        shim.parent.mkdir(parents=True)
+        shim.write_text("@echo off\n", encoding="utf-8")
+        native = npm_dir / "node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"fake")
+        with mock.patch.object(delegate.shutil, "which", return_value=str(shim)), \
+             mock.patch.object(delegate, "sh", return_value=(0, "codex-cli 0.181.0")) as sh_mock:
+            path, ver = delegate.find_codex()
+        if os.name == "nt":
+            self.assertEqual(Path(path), native)
+        else:
+            self.assertEqual(Path(path), shim)
+        self.assertEqual(ver, "0.181.0")
+        sh_mock.assert_called_once_with([path, "--version"])
+
+        # Without native exe, falls back to shim on PATH
+        native.unlink()
+        with mock.patch.object(delegate.shutil, "which", return_value=str(shim)), \
+             mock.patch.object(delegate, "sh", return_value=(0, "codex-cli 0.175.0")):
+            path2, ver2 = delegate.find_codex()
+        self.assertEqual(Path(path2), shim)
+        self.assertEqual(ver2, "0.175.0")
+
+    def test_old_codex_and_rejected_model_warnings(self):
+        # check() warns when codex < 0.180.0 (warning only, exit 0)
+        buf = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value=None), \
+             mock.patch.object(delegate, "find_codex", return_value=("/fake/codex", "0.179.9")), \
+             mock.patch.object(delegate, "sh", return_value=(0, "logged in")), \
+             mock.patch.object(delegate, "codex_rpc",
+                               return_value={"rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 300}}}), \
+             redirect_stdout(buf):
+            rc = delegate.check()
+        self.assertEqual(rc, 0)
+        self.assertIn("npm install -g @openai/codex@latest", buf.getvalue())
+
+        # check() does NOT warn at >= 0.180.0
+        buf_ok = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value=None), \
+             mock.patch.object(delegate, "find_codex", return_value=("/fake/codex", "0.180.0")), \
+             mock.patch.object(delegate, "sh", return_value=(0, "logged in")), \
+             mock.patch.object(delegate, "codex_rpc",
+                               return_value={"rateLimits": {"primary": {"usedPercent": 10, "windowDurationMins": 300}}}), \
+             redirect_stdout(buf_ok):
+            rc_ok = delegate.check()
+        self.assertEqual(rc_ok, 0)
+        self.assertNotIn("npm install -g @openai/codex@latest", buf_ok.getvalue())
+
+        # command() warns when codex is old, and run() warns when codex rejects a model
+        buf_cmd = io.StringIO()
+        with mock.patch.object(delegate, "find_codex", return_value=("/fake/codex", "0.170.0")), \
+             redirect_stdout(buf_cmd):
+            delegate.command(make_run_args(self.work, self.brief, agent="gpt", model="m1"), "p", str(self.work), str(self.runs))
+        self.assertIn("npm install -g @openai/codex@latest", buf_cmd.getvalue())
+
+        w_rej = "import json, sys; print(json.dumps({'type': 'turn.failed', 'error': {'message': 'model is not supported'}})); sys.exit(1)"
+        buf_rej = io.StringIO()
+        with mock.patch.object(delegate, "command", side_effect=fake_worker_cmd(w_rej)), redirect_stdout(buf_rej):
+            rc_rej = delegate.run(make_run_args(self.work, self.brief, agent="gpt", model="bad-m", write=False))
+        self.assertEqual(rc_rej, 1)
+        self.assertIn("npm install -g @openai/codex@latest", buf_rej.getvalue())
+
+    def test_check_new_models_silent_first_run_detects_new_and_ack(self):
+        h1 = self.home / ".codex-a"
+        h2 = self.home / ".codex-b"
+        h1.mkdir()
+        h2.mkdir()
+        (h1 / "models_cache.json").write_text(json.dumps({"models": [{"slug": "gpt-6.3-astra"}]}), encoding="utf-8")
+        (h2 / "models_cache.json").write_text(json.dumps({"models": [{"slug": "gpt-6-luna"}]}), encoding="utf-8")
+        cfg_path = self.home / ".sai-vat" / "config.json"
+        cfg_path.parent.mkdir(parents=True)
+        cfg_text = json.dumps({
+            "levels": {"easy": [["agy", "gemini-4-neon-high", None]]},
+            "codex_homes": ["~/.codex-a", "~/.codex-b"],
+        })
+        cfg_path.write_text(cfg_text, encoding="utf-8")
+        known_path = self.home / ".sai-vat" / "known-models.json"
+
+        agy_list = ["gemini-4-neon-high\tdesc"]
+
+        def fake_sh(cmd, timeout=40, env=None):
+            if "models" in cmd:
+                return 0, "\n".join(agy_list)
+            return 0, "ok"
+
+        # 1) First check: no known-models.json yet -> records silently, no NEW MODELS
+        buf1 = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "quota", return_value=({"agy": 80}, ["agy: 80%"])), \
+             mock.patch.object(delegate, "sh", side_effect=fake_sh), \
+             redirect_stdout(buf1):
+            self.assertEqual(delegate.check(), 0)
+        self.assertNotIn("NEW MODELS:", buf1.getvalue())
+        self.assertTrue(known_path.is_file())
+        self.assertEqual(json.loads(known_path.read_text(encoding="utf-8")),
+                         {"agy": ["gemini-4-neon-high"], "gpt": ["gpt-6-luna", "gpt-6.3-astra"]})
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), cfg_text)
+
+        # 2) New models appear in agy and second codex home -> printed as NEW MODELS
+        agy_list.append("gemini-5-new\tdesc")
+        (h2 / "models_cache.json").write_text(
+            json.dumps({"models": [{"slug": "gpt-6-luna"}, {"slug": "gpt-7-new"}]}), encoding="utf-8")
+        buf2 = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "quota", return_value=({"agy": 80}, ["agy: 80%"])), \
+             mock.patch.object(delegate, "sh", side_effect=fake_sh), \
+             redirect_stdout(buf2):
+            self.assertEqual(delegate.check(), 0)
+        out2 = buf2.getvalue()
+        self.assertIn("NEW MODELS:", out2)
+        self.assertIn("gemini-5-new", out2)
+        self.assertIn("gpt-7-new", out2)
+        self.assertIn("ask the user before using", out2)
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), cfg_text)
+
+        # 3) check --ack records current list; subsequent check has no NEW MODELS
+        buf3 = io.StringIO()
+        with mock.patch.object(delegate, "leave_caller_dir"), \
+             mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "quota", return_value=({"agy": 80}, ["agy: 80%"])), \
+             mock.patch.object(delegate, "sh", side_effect=fake_sh), \
+             redirect_stdout(buf3):
+            self.assertEqual(delegate.main(["check", "--ack"]), 0)
+        self.assertNotIn("NEW MODELS:", buf3.getvalue())
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), cfg_text)
+
+        buf4 = io.StringIO()
+        with mock.patch.object(delegate, "find_agy", return_value="/fake/agy"), \
+             mock.patch.object(delegate, "quota", return_value=({"agy": 80}, ["agy: 80%"])), \
+             mock.patch.object(delegate, "sh", side_effect=fake_sh), \
+             redirect_stdout(buf4):
+            self.assertEqual(delegate.check(), 0)
+        self.assertNotIn("NEW MODELS:", buf4.getvalue())
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), cfg_text)
 
 
 if __name__ == "__main__":

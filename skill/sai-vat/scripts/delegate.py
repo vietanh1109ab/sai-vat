@@ -54,12 +54,111 @@ LEVELS = {
                ("agy", "gemini-4-carbon-high", None, 10), ("agy", "gemini-helium-xhigh", None, 10)],
 }
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+MIN_CODEX_VERSION = "0.180.0"
+CODEX_UPDATE_CMD = "npm install -g @openai/codex@latest"
 
 
-def sh(cmd, timeout=40):
+def sai_vat_dir():
+    return Path.home() / ".sai-vat"
+
+
+def parse_version(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(map(int, m.groups())) if m else ()
+
+
+def codex_too_old(ver):
+    v = parse_version(ver)
+    return bool(v) and v < parse_version(MIN_CODEX_VERSION)
+
+
+def codex_old_warning(ver):
+    return f"WARNING: codex {ver} is older than {MIN_CODEX_VERSION}; update with: {CODEX_UPDATE_CMD}"
+
+
+def min_quota(level, agent):
+    if level == "easy":
+        return 5 if agent == "agy" else 25
+    if level == "normal":
+        return 10 if agent == "agy" else 25
+    return 10
+
+
+def home_label(path):
+    return Path(path).name or str(path)
+
+
+def model_label(model, codex_home=None):
+    return f"{model} ({home_label(codex_home)})" if codex_home else model
+
+
+def format_allowed(entries):
+    return ", ".join(f"{ag}/{m}" + (f" (effort={ef})" if ef is not None else "") for ag, m, ef in entries)
+
+
+def load_config():
+    cfg_path = sai_vat_dir() / "config.json"
+    if not os.path.lexists(cfg_path):
+        return None
+    try:
+        with open(cfg_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as e:
+        sys.exit(f"ERROR: invalid or unreadable config {cfg_path}: {e}")
+    if not isinstance(data, dict) or set(data) - {"levels", "codex_homes"}:
+        sys.exit(f"ERROR: invalid config {cfg_path}: expected object with 'levels' (and optional 'codex_homes')")
+    raw_levels = data.get("levels")
+    if not isinstance(raw_levels, dict) or not raw_levels:
+        sys.exit(f"ERROR: invalid config {cfg_path}: 'levels' must be a non-empty object")
+    levels, allowed = {}, []
+    for lvl, items in raw_levels.items():
+        if lvl not in LEVELS or not isinstance(items, list):
+            sys.exit(f"ERROR: invalid config {cfg_path}: bad level '{lvl}'")
+        parsed = []
+        for entry in items:
+            if not isinstance(entry, list) or len(entry) != 3:
+                sys.exit(f"ERROR: invalid config {cfg_path}: level '{lvl}' entries must be [agent, model, effort]")
+            ag, m, ef = entry
+            if (ag not in ("agy", "gpt") or not isinstance(m, str) or not m.strip()
+                    or (ef is not None and (not isinstance(ef, str) or not ef.strip()))):
+                sys.exit(f"ERROR: invalid config {cfg_path}: invalid entry in level '{lvl}'")
+            parsed.append((ag, m, ef, min_quota(lvl, ag)))
+            if (ag, m, ef) not in allowed:
+                allowed.append((ag, m, ef))
+        levels[lvl] = parsed
+    if not allowed:
+        sys.exit(f"ERROR: invalid config {cfg_path}: no allowed models defined")
+    codex_homes = None
+    if "codex_homes" in data:
+        raw_homes = data["codex_homes"]
+        if (not isinstance(raw_homes, list) or not raw_homes
+                or any(not isinstance(h, str) or not h.strip() for h in raw_homes)):
+            sys.exit(f"ERROR: invalid config {cfg_path}: 'codex_homes' must be a non-empty list of paths")
+        codex_homes = [os.path.abspath(os.path.expanduser(h)) for h in raw_homes]
+    return {"levels": levels, "allowed": allowed, "allowed_set": set(allowed), "codex_homes": codex_homes}
+
+
+def validate_allowed(cfg, agent, model, effort):
+    if not cfg:
+        return
+    if (agent, model, effort) not in cfg["allowed_set"]:
+        ef_s = f" (effort={effort})" if effort is not None else ""
+        sys.exit(f"ERROR: {agent}/{model}{ef_s} is not allowed by ~/.sai-vat/config.json. "
+                 f"Allowed: {format_allowed(cfg['allowed'])}")
+
+
+def codex_env(codex_home):
+    if not codex_home:
+        return None
+    env = os.environ.copy()
+    env["CODEX_HOME"] = codex_home
+    return env
+
+
+def sh(cmd, timeout=40, env=None):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                           timeout=timeout, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW, env=env)
         return p.returncode, (p.stdout + p.stderr).strip()
     except (OSError, subprocess.TimeoutExpired) as e:
         return -1, str(e)
@@ -80,30 +179,50 @@ def find_agy():
     return shutil.which("agy")
 
 
+def resolve_codex_exe(cli):
+    """On Windows, prefer the native codex.exe shipped inside the same npm package as the PATH shim."""
+    if os.name != "nt" or not cli:
+        return cli
+    p = Path(cli)
+    if p.suffix.lower() == ".exe":
+        return cli
+    arch = (os.environ.get("PROCESSOR_ARCHITECTURE") or "").lower()
+    want_arm = "arm" in arch or "aarch64" in arch
+    found = []
+    for base in dict.fromkeys((p.parent, resolved_path(p).parent)):
+        root = base / "node_modules" / "@openai"
+        if root.is_dir():
+            for exe in glob.glob(str(root / "codex*" / "**" / "codex.exe"), recursive=True):
+                if os.path.isfile(exe):
+                    found.append(exe)
+    if not found:
+        return cli
+    def score(exe):
+        low = exe.lower()
+        is_arm = "arm64" in low or "aarch64" in low
+        is_x64 = "x86_64" in low or "x64" in low or "amd64" in low
+        arch_match = is_arm if want_arm else is_x64
+        return (not arch_match, len(Path(exe).parts), low)
+    found.sort(key=score)
+    return found[0]
+
+
 def find_codex():
-    """Newest codex on the machine: the one on PATH is often too old for new models."""
-    home, local = os.path.expanduser("~"), os.environ.get("LOCALAPPDATA", "")
-    found = glob.glob(os.path.join(home, ".vscode", "extensions", "openai.chatgpt-*", "bin", "*", "codex.exe"))
-    if local:
-        found += glob.glob(os.path.join(local, "OpenAI", "Codex", "bin", "**", "codex.exe"), recursive=True)
+    """Standalone Codex CLI from PATH only; on Windows prefer native codex.exe in the npm package."""
     cli = shutil.which("codex")
-    if cli:
-        found.append(cli)
-    best, best_v = None, ()
-    for path in found:
-        m = re.search(r"(\d+)\.(\d+)\.(\d+)", sh([path, "--version"])[1])
-        v = tuple(map(int, m.groups())) if m else ()
-        if v > best_v:
-            best, best_v = path, v
-    return best, ".".join(map(str, best_v))
+    if not cli:
+        return None, ""
+    path = resolve_codex_exe(cli)
+    v = parse_version(sh([path, "--version"])[1])
+    return path, ".".join(map(str, v))
 
 
-def codex_rpc(codex, method, params=None, timeout=25):
+def codex_rpc(codex, method, params=None, timeout=25, env=None):
     """Ask codex's own app-server. Costs no model tokens."""
     try:
         p = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                             creationflags=NO_WINDOW)
+                             creationflags=NO_WINDOW, env=env)
     except OSError:
         return None
     killer = threading.Timer(timeout, p.kill)
@@ -134,8 +253,22 @@ def codex_rpc(codex, method, params=None, timeout=25):
 
 # ---------- check / models ----------
 
-def quota():
-    """-> ({"agy": % left for Gemini, "agy-claude": ..., "gpt": ...} with usable ones only, lines to print)"""
+def gpt_home_quota(codex, codex_home=None):
+    label = f"gpt ({home_label(codex_home)})" if codex_home else "gpt"
+    env = codex_env(codex_home)
+    if sh([codex, "login", "status"], env=env)[0] != 0:
+        return False, [f"{label}: NO - login check failed (not logged in, or blocked by a sandbox)"]
+    res = (codex_rpc(codex, "account/rateLimits/read", env=env) or {}).get("rateLimits") or {}
+    wins = [res[k] for k in ("primary", "secondary") if isinstance(res.get(k), dict) and "usedPercent" in res[k]]
+    if wins:
+        pct = min(100 - w["usedPercent"] for w in wins)
+        hlines = [f"{label} {(w.get('windowDurationMins') or 0) / 60:g}h: {100 - w['usedPercent']:g}% left" for w in wins]
+        return pct, hlines
+    return None, [f"{label}: limit unknown"]
+
+
+def quota(codex_homes=None):
+    """-> ({"agy": % left for Gemini, "agy-claude": ..., "gpt": % left or [(home, % left)]} usable only, lines)"""
     left, lines = {}, []
     agy = find_agy()
     code, out = sh([agy, "usage"]) if agy else (1, "not installed")
@@ -149,20 +282,89 @@ def quota():
         left[key] = min(left.get(key, 100), pct)
         lines.append(f"{key} {r[1].replace(' Limit Remaining', '')}: {pct:g}% left")
     codex, ver = find_codex()
-    if not codex or sh([codex, "login", "status"])[0] != 0:
-        lines.append("gpt: NO - " + ("login check failed (not logged in, or blocked by a sandbox)"
-                                     if codex else "codex not installed"))
+    if codex and codex_too_old(ver):
+        lines.append(codex_old_warning(ver))
+    if not codex:
+        lines.append("gpt: NO - codex not installed")
+    elif codex_homes:
+        usable = []
+        for h in codex_homes:
+            pct, hlines = gpt_home_quota(codex, h)
+            lines.extend(hlines)
+            if pct is not False and (pct is None or pct > 0):
+                usable.append((h, pct))
+        if usable:
+            left["gpt"] = usable
     else:
-        res = (codex_rpc(codex, "account/rateLimits/read") or {}).get("rateLimits") or {}
-        wins = [res[k] for k in ("primary", "secondary") if isinstance(res.get(k), dict) and "usedPercent" in res[k]]
-        if wins:
-            left["gpt"] = min(100 - w["usedPercent"] for w in wins)
-            for w in wins:
-                lines.append(f"gpt {(w.get('windowDurationMins') or 0) / 60:g}h: {100 - w['usedPercent']:g}% left")
-        else:
-            left["gpt"] = None
-            lines.append("gpt: limit unknown")
-    return {k: v for k, v in left.items() if v is None or v > 0}, lines
+        pct, hlines = gpt_home_quota(codex, None)
+        lines.extend(hlines)
+        if pct is not False and (pct is None or pct > 0):
+            left["gpt"] = pct
+    usable_left = {}
+    for k, v in left.items():
+        if isinstance(v, list):
+            if v:
+                usable_left[k] = v
+        elif v is None or v > 0:
+            usable_left[k] = v
+    return usable_left, lines
+
+
+def read_codex_model_slugs(home_dir):
+    path = Path(home_dir) / "models_cache.json"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    items = data.get("models", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+    return [item["slug"].strip() for item in items
+            if isinstance(item, dict) and isinstance(item.get("slug"), str) and item["slug"].strip()]
+
+
+def available_models(codex_homes=None):
+    agy_ids = []
+    agy = find_agy()
+    if agy:
+        code, out = sh([agy, "models"])
+        if code == 0 and out:
+            tab_lines = [l for l in out.splitlines() if "\t" in l]
+            if tab_lines:
+                agy_ids = [l.split("\t")[0].strip() for l in tab_lines if l.split("\t")[0].strip()]
+            else:
+                agy_ids = [l.strip().split()[0] for l in out.splitlines() if l.strip()]
+    homes = list(codex_homes) if codex_homes else [os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")]
+    gpt_ids = []
+    for h in homes:
+        gpt_ids.extend(read_codex_model_slugs(h))
+    return sorted(set(agy_ids)), sorted(set(gpt_ids))
+
+
+def check_new_models(codex_homes=None, ack=False):
+    agy_ids, gpt_ids = available_models(codex_homes)
+    if agy_ids:
+        print("agy models: " + ", ".join(agy_ids))
+    if gpt_ids:
+        print("gpt models: " + ", ".join(gpt_ids))
+    known_path = sai_vat_dir() / "known-models.json"
+    current = {"agy": agy_ids, "gpt": gpt_ids}
+    if ack or not os.path.lexists(known_path):
+        if ack or agy_ids or gpt_ids:
+            os.makedirs(known_path.parent, exist_ok=True)
+            with open(known_path, "w", encoding="utf-8") as fh:
+                json.dump(current, fh, indent=2)
+        return
+    try:
+        with open(known_path, encoding="utf-8") as fh:
+            known = json.load(fh)
+        known_agy = set(known.get("agy") or []) if isinstance(known, dict) else set()
+        known_gpt = set(known.get("gpt") or []) if isinstance(known, dict) else set()
+    except (OSError, ValueError):
+        known_agy, known_gpt = set(), set()
+    unknown = ([f"agy/{m}" for m in agy_ids if m not in known_agy]
+               + [f"gpt/{m}" for m in gpt_ids if m not in known_gpt])
+    if unknown:
+        print(f"NEW MODELS: {', '.join(unknown)} - ask the user before using")
 
 
 def sandbox_hint():
@@ -171,16 +373,21 @@ def sandbox_hint():
               "with no variables, pipes, ; or & so the sai-vat rule matches. Do not read delegate.py to debug it.")
 
 
-def check():
-    left, lines = quota()
+def check(ack=False):
+    cfg = load_config()
+    codex_homes = cfg["codex_homes"] if cfg else None
+    left, lines = quota(codex_homes) if codex_homes else quota()
     print("\n".join(lines))
+    check_new_models(codex_homes, ack=ack)
     if not left:
         print("NOBODY AVAILABLE: ask the user before doing the work yourself.")
         sandbox_hint()
     return 0 if left else 3
 
 
-def candidates(level, main):
+def candidates(level, main, cfg=None):
+    if cfg is not None:
+        return list(cfg["levels"].get(level, []))  # the owner's order wins over the host's
     choices = LEVELS[level]
     if main == "codex":
         # Design normally has only a GPT choice. Offer the hard-level Gemini models first.
@@ -194,39 +401,162 @@ def candidates(level, main):
     return choices
 
 
-def pick(level, skip=None, main=MAIN, agent=None, tried=()):
+def try_lock_gpt():
+    """Machine-wide lock for gpt runs when codex_homes is configured. Returns open file handle or None if busy."""
+    lock_dir_path = sai_vat_dir() / "locks"
+    os.makedirs(lock_dir_path, exist_ok=True)
+    fh = open(lock_dir_path / "gpt.lock", "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def unlock_file(fh):
+    if not fh:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def pick_gpt_home(codex_homes, gpt_left, need, tried_homes=()):
+    """Choose first home with enough quota; -> (chosen_home, fallback_home, first_skipped_pair)."""
+    home_map = dict(gpt_left) if isinstance(gpt_left, list) else None
+    fallback, first_skipped = None, None
+    for h in codex_homes:
+        if h in tried_homes:
+            continue
+        if home_map is not None:
+            if h not in home_map:
+                first_skipped = first_skipped or (h, "unavailable")
+                continue
+            pct = home_map[h]
+        else:
+            pct = gpt_left
+        if pct is None:
+            fallback = fallback or h
+            first_skipped = first_skipped or (h, "limit unknown")
+        elif pct >= need:
+            return h, fallback, first_skipped
+        else:
+            first_skipped = first_skipped or (h, "low quota")
+    return None, fallback, first_skipped
+
+
+def pick_candidate(level, skip=None, main=MAIN, agent=None, tried=(), cfg=None,
+                   user_effort=None, tried_homes=(), gpt_lock=None, acquire_lock=True,
+                   announce_switch=True):
+    codex_homes = cfg["codex_homes"] if cfg else None
     offered = []  # what agy offers depends on the account signed in
     agy = find_agy()
     t = threading.Thread(target=lambda: offered.extend(sh([agy, "models"])[1].split()) if agy else None)
     t.start()
-    left, lines = quota()
+    left, lines = quota(codex_homes) if codex_homes else quota()
     t.join()
-    fallback = None
-    for cand_agent, model, effort, need in candidates(level, main):
+    fallback, first_skipped = None, None
+    gpt_busy, tried_lock = False, False
+    for cand_agent, model, effort, need in candidates(level, main, cfg):
+        if cand_agent == skip or (agent and cand_agent != agent) or model in tried:
+            continue
+        if cfg and user_effort is not None and effort != user_effort:
+            continue
+        if cand_agent == "gpt" and codex_homes:
+            if gpt_lock is None and acquire_lock:
+                if not tried_lock:
+                    tried_lock = True
+                    gpt_lock = try_lock_gpt()
+                    gpt_busy = gpt_lock is None
+                if gpt_busy:
+                    first_skipped = first_skipped or (model, "gpt busy")
+                    continue
+            if "gpt" not in left:
+                first_skipped = first_skipped or (model, "unavailable")
+                continue
+            chosen_h, fb_h, h_skip = pick_gpt_home(codex_homes, left["gpt"], need, tried_homes)
+            if h_skip:
+                first_skipped = first_skipped or (model_label(model, h_skip[0]), h_skip[1])
+            if chosen_h:
+                to_label = model_label(model, chosen_h)
+                if announce_switch and first_skipped and first_skipped[0] != to_label:
+                    print(f"SWITCH: {first_skipped[0]} -> {to_label} ({first_skipped[1]})", flush=True)
+                return cand_agent, model, effort, chosen_h, gpt_lock
+            if fb_h:
+                fallback = fallback or (cand_agent, model, effort, fb_h)
+            continue
         key = "agy-claude" if cand_agent == "agy" and model.startswith("claude") else cand_agent
-        if (cand_agent == skip or (agent and cand_agent != agent) or model in tried
-                or (cand_agent != "gpt" and model not in offered) or key not in left):
+        if cand_agent != "gpt" and model not in offered:
+            first_skipped = first_skipped or (model, "not offered")
+            continue
+        if key not in left:
+            first_skipped = first_skipped or (model, "unavailable")
             continue
         if left[key] is None:
-            fallback = fallback or (cand_agent, model, effort)
+            fallback = fallback or (cand_agent, model, effort, None)
+            first_skipped = first_skipped or (model, "limit unknown")
         elif left[key] >= need:
-            return cand_agent, model, effort
+            if cand_agent != "gpt" and gpt_lock:
+                unlock_file(gpt_lock)
+                gpt_lock = None
+            if announce_switch and first_skipped and first_skipped[0] != model:
+                print(f"SWITCH: {first_skipped[0]} -> {model} ({first_skipped[1]})", flush=True)
+            return cand_agent, model, effort, None, gpt_lock
+        else:
+            first_skipped = first_skipped or (model, "low quota")
     if fallback:
-        return fallback
+        cand_agent, model, effort, h = fallback
+        if cand_agent != "gpt" and gpt_lock:
+            unlock_file(gpt_lock)
+            gpt_lock = None
+        to_label = model_label(model, h)
+        if announce_switch and first_skipped and first_skipped[0] != to_label:
+            print(f"SWITCH: {first_skipped[0]} -> {to_label} ({first_skipped[1]})", flush=True)
+        return cand_agent, model, effort, h, gpt_lock
+    unlock_file(gpt_lock)
+    if gpt_busy:
+        lines = list(lines) + ["gpt: busy (another gpt run is active)"]
     print(f"NOBODY AVAILABLE for '{level}'. Ask the user before doing it yourself or using another level.\n"
           + "\n".join(lines))
     sandbox_hint()
     sys.exit(3)
 
 
+def pick(level, skip=None, main=MAIN, agent=None, tried=()):
+    cfg = load_config()
+    cand_agent, model, effort, _, lock = pick_candidate(
+        level, skip=skip, main=main, agent=agent, tried=tried, cfg=cfg, acquire_lock=False)
+    unlock_file(lock)
+    return cand_agent, model, effort
+
+
 def models():
+    cfg = load_config()
     agy = find_agy()
     if agy:
         ids = [l.split("\t")[0] for l in sh([agy, "models"])[1].splitlines() if "\t" in l]
         print("agy: " + " ".join(ids))
     codex, _ = find_codex()
     if codex:
-        for m in (codex_rpc(codex, "model/list") or {}).get("data", []):
+        env = codex_env(cfg["codex_homes"][0]) if cfg and cfg["codex_homes"] else None
+        for m in (codex_rpc(codex, "model/list", env=env) or {}).get("data", []):
             print(f"gpt: {m.get('id')} - {m.get('description')}")
     return 0
 
@@ -419,9 +749,12 @@ first, and cite file:line for every claim about the code."""
 
 def command(a, prompt, root, rundir):
     if a.agent == "gpt":
-        codex, _ = find_codex()
+        codex, ver = find_codex()
         if not codex:
             sys.exit("ERROR: codex not found")
+        if codex_too_old(ver) and not getattr(a, "_warned_old_codex", False):
+            a._warned_old_codex = True
+            print(codex_old_warning(ver), flush=True)
         opts = ["--json", "--skip-git-repo-check", "-m", a.model, "-o", os.path.join(rundir, "result.md"),
                 "-c", f'model_reasoning_effort="{a.effort or "medium"}"',
                 "-c", f'sandbox_mode="{"workspace-write" if a.write else "read-only"}"',
@@ -516,6 +849,8 @@ def fallback_reason(a, code, timed_out, out, err, text, warn, changes):
         return None
     failed = code != 0 or not text or is_json_error(a.agent, out)
     blob = f"{text}\n{out}\n{err}".lower()
+    if failed and "hit your usage limit" in blob:
+        return "usage limit"
     if failed and any(s in blob for s in ("invalid model selection", "not recognized", "model is not supported")):
         return "model rejected"
     if any(w.startswith("denied actions:") for w in warn) and (failed or a.write):
@@ -532,10 +867,13 @@ def run_folder(run_id):
 
 
 def work_dir(folder):
+    root = resolved_path(folder)
+    cfg_dir = resolved_path(sai_vat_dir())
+    if root == cfg_dir or root.is_relative_to(cfg_dir) or cfg_dir.is_relative_to(root):
+        sys.exit(f"ERROR: refuses protected --dir: {root}")
     if not CODEX_LOCKED:
         return os.path.abspath(folder)
     home = INSTALL_HOME.parent
-    root = resolved_path(folder)
     roaming = resolved_path(os.getenv("APPDATA") or home / "AppData" / "Roaming")
     # Programs and startup scripts live here; a worker writing them would run code later, outside any sandbox.
     appdata, documents = home / "AppData", home / "Documents"
@@ -558,160 +896,232 @@ def run(a):
     if os.environ.get("SAI_VAT_WORKER"):
         sys.exit("ERROR: already inside a sai-vat worker (SAI_VAT_WORKER is set); do the task yourself instead of delegating")
     from_level, only_agent, user_effort = False, None, a.effort
+    codex_home, gpt_lock = None, None
     root = validate_run_options(a)
-    if a.cont is not None:
-        with open(os.path.join(run_folder(a.cont), "meta.json"), encoding="utf-8") as fh:
-            m = json.load(fh)
-        a.agent, a.model, a.effort, a.dir, a.write = m["agent"], m["model"], m["effort"], m["dir"], m["write"]
-        a.session, a.allow, a.verify = m["session"], a.allow or m["allow"], a.verify or m["verify"]
-        root = validate_run_options(a)
-    if not root:
-        sys.exit("ERROR: --dir is missing")
-    if not os.path.isdir(root):
-        sys.exit(f"ERROR: no such folder: {root}")
-    if a.model and not a.agent:
-        sys.exit("ERROR: --model requires --agent")
-    elif a.agent and a.model:
-        pass
-    elif a.level:
-        from_level, only_agent = True, a.agent
-        a.agent, a.model, effort = pick(a.level, a.skip, a.main, agent=only_agent)
-        a.effort = user_effort or effort
-    else:
-        sys.exit("ERROR: give --level, or --agent with --model, or --continue")
-    if a.brief:
-        with open(a.brief, encoding="utf-8-sig") as fh:
-            brief = fh.read().strip()
-    else:
-        brief = sys.stdin.read().strip()
-    if not brief:
-        sys.exit("ERROR: the brief is empty")
-    prune()
-    a.allow = list(dict.fromkeys(a.allow + (a.verify if a.write else [])))
-    lock = lock_dir(root) if a.write else None
-    tried, attempt = set(), 0
+    cfg = load_config()
+    codex_homes = cfg["codex_homes"] if cfg else None
     try:
-        while True:
-            attempt += 1
-            before, after, snap = None, None, ""
-            try:
-                base_id = time.strftime("%Y%m%d-%H%M%S") + f"-{a.agent}-{os.getpid()}"
-                run_id, n = base_id, 1
-                while os.path.exists(os.path.join(RUNS, run_id)):
-                    n += 1
-                    run_id = f"{base_id}-{n}"
-                rundir = os.path.join(RUNS, run_id)
-                snap = os.path.join(rundir, "before")
-                os.makedirs(snap)
-                with open(os.path.join(rundir, "brief.md"), "w", encoding="utf-8") as fh:
-                    fh.write(brief)
-                before = snapshot(root, snap) if a.write else fingerprint(root)
-                secrets = sorted(r for r in before if is_secret(r))
-                if secrets and attempt == 1:
-                    print(f"WARNING: secret files in {root} (worker can read them): {', '.join(secrets)}", flush=True)
-
-                values = secret_values(root, secrets)
-
-                prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
-                cmd, stdin = command(a, prompt, root, rundir)
-                t0, timed_out = time.time(), False
-                worker_env = os.environ.copy()
-                worker_env["SAI_VAT_WORKER"] = "1"
-                p = subprocess.Popen(cmd, cwd=root, env=worker_env,
-                                     stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                                     errors="replace", creationflags=NO_WINDOW)
+        if a.cont is not None:
+            with open(os.path.join(run_folder(a.cont), "meta.json"), encoding="utf-8") as fh:
+                m = json.load(fh)
+            a.agent, a.model, a.effort, a.dir, a.write = m["agent"], m["model"], m["effort"], m["dir"], m["write"]
+            a.session, a.allow, a.verify = m["session"], a.allow or m["allow"], a.verify or m["verify"]
+            codex_home = m.get("codex_home") if a.agent == "gpt" else None
+            root = validate_run_options(a)
+            validate_allowed(cfg, a.agent, a.model, a.effort)
+        if not root:
+            sys.exit("ERROR: --dir is missing")
+        if not os.path.isdir(root):
+            sys.exit(f"ERROR: no such folder: {root}")
+        if a.cont is not None:
+            if a.agent == "gpt" and codex_homes:
+                gpt_lock = try_lock_gpt()
+                if gpt_lock is None:
+                    print("NOBODY AVAILABLE: gpt is busy (another gpt run is active).")
+                    sys.exit(3)
+        elif a.model and not a.agent:
+            sys.exit("ERROR: --model requires --agent")
+        elif a.agent and a.model:
+            if cfg and a.effort is None:
+                a.effort = next((ef for ag, m, ef in cfg["allowed"] if (ag, m) == (a.agent, a.model)), None)
+            validate_allowed(cfg, a.agent, a.model, a.effort)
+            if a.agent == "gpt" and codex_homes:
+                gpt_lock = try_lock_gpt()
+                if gpt_lock is None:
+                    print("NOBODY AVAILABLE: gpt is busy (another gpt run is active).")
+                    sys.exit(3)
+                left, lines = quota(codex_homes)
+                if "gpt" not in left:
+                    print("NOBODY AVAILABLE for gpt.\n" + "\n".join(lines))
+                    sandbox_hint()
+                    sys.exit(3)
+                need = min((n for items in cfg["levels"].values() for ag, m, ef, n in items
+                            if (ag, m, ef) == (a.agent, a.model, a.effort)), default=10)
+                chosen_h, fb_h, h_skip = pick_gpt_home(codex_homes, left["gpt"], need)
+                codex_home = chosen_h or fb_h
+                if not codex_home:
+                    print("NOBODY AVAILABLE for gpt.\n" + "\n".join(lines))
+                    sandbox_hint()
+                    sys.exit(3)
+                if h_skip and h_skip[0] != codex_home:
+                    print(f"SWITCH: {model_label(a.model, h_skip[0])} -> {model_label(a.model, codex_home)} ({h_skip[1]})",
+                          flush=True)
+        elif a.level:
+            from_level, only_agent = True, a.agent
+            if cfg and user_effort is not None:
+                cands = [c for c in candidates(a.level, a.main, cfg)
+                         if c[0] != a.skip and (not only_agent or c[0] == only_agent)]
+                if cands and not any(c[2] == user_effort for c in cands):
+                    sys.exit(f"ERROR: effort '{user_effort}' is not allowed by ~/.sai-vat/config.json. "
+                             f"Allowed: {format_allowed(cfg['allowed'])}")
+            a.agent, a.model, effort, codex_home, gpt_lock = pick_candidate(
+                a.level, a.skip, a.main, agent=only_agent, cfg=cfg, user_effort=user_effort)
+            a.effort = user_effort or effort
+            validate_allowed(cfg, a.agent, a.model, a.effort)
+        else:
+            sys.exit("ERROR: give --level, or --agent with --model, or --continue")
+        if a.brief:
+            with open(a.brief, encoding="utf-8-sig") as fh:
+                brief = fh.read().strip()
+        else:
+            brief = sys.stdin.read().strip()
+        if not brief:
+            sys.exit("ERROR: the brief is empty")
+        prune()
+        a.allow = list(dict.fromkeys(a.allow + (a.verify if a.write else [])))
+        lock = lock_dir(root) if a.write else None
+        tried, tried_homes, attempt = set(), set(), 0
+        try:
+            while True:
+                attempt += 1
+                before, after, snap = None, None, ""
                 try:
-                    out, err = p.communicate(stdin, timeout=a.timeout * 60)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    if os.name == "nt":
-                        sh(["taskkill", "/T", "/F", "/PID", str(p.pid)])
-                    p.kill()
-                    out, err = p.communicate()
-                values |= secret_values(root, [r for r, _ in walk(root) if is_secret(r)])
-                out, err = redact(out, values), redact(err, values)
-                with open(os.path.join(rundir, "log.txt"), "w", encoding="utf-8") as fh:
-                    fh.write(out + "\n--- stderr ---\n" + err)
+                    base_id = time.strftime("%Y%m%d-%H%M%S") + f"-{a.agent}-{os.getpid()}"
+                    run_id, n = base_id, 1
+                    while os.path.exists(os.path.join(RUNS, run_id)):
+                        n += 1
+                        run_id = f"{base_id}-{n}"
+                    rundir = os.path.join(RUNS, run_id)
+                    snap = os.path.join(rundir, "before")
+                    os.makedirs(snap)
+                    with open(os.path.join(rundir, "brief.md"), "w", encoding="utf-8") as fh:
+                        fh.write(brief)
+                    before = snapshot(root, snap) if a.write else fingerprint(root)
+                    secrets = sorted(r for r in before if is_secret(r))
+                    if secrets and attempt == 1:
+                        print(f"WARNING: secret files in {root} (worker can read them): {', '.join(secrets)}", flush=True)
 
-                session, text, tokens, warn = parse(a, out, rundir)
-                text = redact(text, values)
-                result = os.path.join(rundir, "result.md")
-                if values and os.path.exists(result):
-                    with open(result, encoding="utf-8", errors="replace") as fh:
-                        clean = redact(fh.read(), values)
-                    with open(result, "w", encoding="utf-8") as fh:
-                        fh.write(clean)
-                after = fingerprint(root)
-                patch = os.path.join(rundir, "changes.patch")
-                changes = compare(root, snap, before, after, patch) if a.write else \
-                    [("CHANGED IN READ-ONLY RUN", r, "") for r in sorted(set(before) | set(after)) if before.get(r) != after.get(r)]
-                build_changed = [r for _, r, _ in changes if is_build_config(r)]
-                if build_changed:
-                    warn.append(f"build config changed: {', '.join(build_changed)}")
-                with open(os.path.join(rundir, "meta.json"), "w", encoding="utf-8") as fh:
-                    json.dump({"dir": root, "write": a.write, "session": session, "agent": a.agent,
-                               "model": a.model, "effort": a.effort, "allow": a.allow, "verify": a.verify,
-                               "before": {r: before.get(r) for _, r, _ in changes},
-                               "after": {r: after.get(r) for _, r, _ in changes}}, fh)
-                reason = fallback_reason(a, p.returncode, timed_out, out, err, text, warn, changes) if from_level else None
-                if reason:
-                    tried.add(a.model)
-                    failed_model = a.model
-                    try:
-                        next_agent, next_model, next_effort = pick(a.level, a.skip, a.main, agent=only_agent, tried=tried)
-                    except SystemExit:  # say why the last one failed, not only that nobody is left
-                        print(f"FAILED {run_id}: {failed_model}: {reason}")
-                        raise
-                    print(f"FALLBACK: {failed_model}: {reason} -> {next_model}", flush=True)
-                    a.agent, a.model, a.effort = next_agent, next_model, user_effort or next_effort
-                    continue
+                    values = secret_values(root, secrets)
 
-                ok = p.returncode == 0 and bool(text) and not timed_out and not is_json_error(a.agent, out)
-                print(f"{'DONE' if ok else 'TIMED OUT' if timed_out else 'FAILED (exit %s)' % p.returncode}"
-                      f" {run_id} | {a.model} {a.effort or ''} | {time.time() - t0:.0f}s")
-                for kind, rel, note in changes[:30]:
-                    print(f"  {kind} {rel}{note}")
-                if len(changes) > 30:
-                    print(f"  ... and {len(changes) - 30} more files")
-                if a.write and not changes:
-                    print("WARNING: no file changed")
-                for w in warn:
-                    print("WARNING: " + w)
-                for c in a.verify if ok else []:
+                    prompt = brief + (RULES_WRITE if a.write else RULES_READ).format(dir=root)
+                    cmd, stdin = command(a, prompt, root, rundir)
+                    t0, timed_out = time.time(), False
+                    worker_env = os.environ.copy()
+                    worker_env["SAI_VAT_WORKER"] = "1"
+                    if a.agent == "gpt" and codex_home:
+                        worker_env["CODEX_HOME"] = codex_home
+                    p = subprocess.Popen(cmd, cwd=root, env=worker_env,
+                                         stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                         errors="replace", creationflags=NO_WINDOW)
                     try:
-                        v = subprocess.run(c, shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                                           errors="replace", stdin=subprocess.DEVNULL, timeout=600, creationflags=NO_WINDOW)
-                        code, tail = v.returncode, (v.stdout + v.stderr).strip()
+                        out, err = p.communicate(stdin, timeout=a.timeout * 60)
                     except subprocess.TimeoutExpired:
-                        code, tail = "timeout", ""
-                    ok = ok and code == 0
-                    print(f"CHECK {'PASS' if code == 0 else f'FAIL ({code})'}: {c}")
-                    if code != 0:
-                        print(redact(tail, values)[-1500:])
-                print("REPORT (a claim, not proof): " + text[:a.max_chars]
-                      + (" [cut, rest in result.md]" if len(text) > a.max_chars else ""))
-                if not text and err.strip():
-                    print("STDERR: " + err.strip()[-600:])
-                if a.write and changes:
-                    with open(patch, encoding="utf-8") as fh:
-                        diff = fh.read()
-                    if diff.count("\n") <= a.diff:
-                        print("DIFF:\n" + diff)
-                    else:
-                        print(f"DIFF: {diff.count(chr(10))} lines, in {patch}")
-                        bdiff = "".join("".join(d) for r in build_changed
-                                        if not is_secret(r) and not (before.get(r, "") + after.get(r, "")).count("stat:")
-                                        for d in [file_diff(root, snap, r)] if d)
-                        if bdiff:
-                            print("BUILD CONFIG DIFF:\n" + bdiff)
-                return 0 if ok else 1
-            finally:
-                if a.write and before is not None:
-                    cleanup_secrets(root, snap, before, after)
+                        timed_out = True
+                        if os.name == "nt":
+                            sh(["taskkill", "/T", "/F", "/PID", str(p.pid)])
+                        p.kill()
+                        out, err = p.communicate()
+                    values |= secret_values(root, [r for r, _ in walk(root) if is_secret(r)])
+                    out, err = redact(out, values), redact(err, values)
+                    with open(os.path.join(rundir, "log.txt"), "w", encoding="utf-8") as fh:
+                        fh.write(out + "\n--- stderr ---\n" + err)
+
+                    session, text, tokens, warn = parse(a, out, rundir)
+                    text = redact(text, values)
+                    result = os.path.join(rundir, "result.md")
+                    if values and os.path.exists(result):
+                        with open(result, encoding="utf-8", errors="replace") as fh:
+                            clean = redact(fh.read(), values)
+                        with open(result, "w", encoding="utf-8") as fh:
+                            fh.write(clean)
+                    after = fingerprint(root)
+                    patch = os.path.join(rundir, "changes.patch")
+                    changes = compare(root, snap, before, after, patch) if a.write else \
+                        [("CHANGED IN READ-ONLY RUN", r, "") for r in sorted(set(before) | set(after)) if before.get(r) != after.get(r)]
+                    build_changed = [r for _, r, _ in changes if is_build_config(r)]
+                    if build_changed:
+                        warn.append(f"build config changed: {', '.join(build_changed)}")
+                    with open(os.path.join(rundir, "meta.json"), "w", encoding="utf-8") as fh:
+                        json.dump({"dir": root, "write": a.write, "session": session, "agent": a.agent,
+                                   "model": a.model, "effort": a.effort, "allow": a.allow, "verify": a.verify,
+                                   "codex_home": codex_home if a.agent == "gpt" else None,
+                                   "before": {r: before.get(r) for _, r, _ in changes},
+                                   "after": {r: after.get(r) for _, r, _ in changes}}, fh)
+                    raw_reason = fallback_reason(a, p.returncode, timed_out, out, err, text, warn, changes)
+                    if a.agent == "gpt" and raw_reason == "model rejected":
+                        print(f"WARNING: codex rejected model '{a.model}'; update codex with: {CODEX_UPDATE_CMD}",
+                              flush=True)
+                    reason = raw_reason if from_level else (
+                        raw_reason if a.cont is None and a.agent == "gpt" and codex_homes and raw_reason == "usage limit"
+                        else None)
+                    if reason:
+                        failed_label = model_label(a.model, codex_home if a.agent == "gpt" else None)
+                        if reason == "usage limit" and a.agent == "gpt" and codex_homes and codex_home:
+                            tried_homes.add(codex_home)
+                        else:
+                            tried.add(a.model)
+                        if from_level:
+                            try:
+                                next_agent, next_model, next_effort, next_home, gpt_lock = pick_candidate(
+                                    a.level, a.skip, a.main, agent=only_agent, tried=tried, cfg=cfg,
+                                    user_effort=user_effort, tried_homes=tried_homes, gpt_lock=gpt_lock,
+                                    announce_switch=False)
+                            except SystemExit:  # say why the last one failed, not only that nobody is left
+                                print(f"FAILED {run_id}: {failed_label}: {reason}")
+                                raise
+                            next_label = model_label(next_model, next_home if next_agent == "gpt" else None)
+                            print(f"FALLBACK: {failed_label}: {reason} -> {next_label}", flush=True)
+                            a.agent, a.model, a.effort = next_agent, next_model, user_effort or next_effort
+                            codex_home = next_home
+                            continue
+                        else:
+                            left, _ = quota(codex_homes)
+                            chosen_h, fb_h, _ = pick_gpt_home(codex_homes, left.get("gpt", []), 10, tried_homes) if "gpt" in left else (None, None, None)
+                            next_home = chosen_h or fb_h
+                            if next_home:
+                                print(f"FALLBACK: {failed_label}: {reason} -> {model_label(a.model, next_home)}",
+                                      flush=True)
+                                codex_home = next_home
+                                continue
+
+                    ok = p.returncode == 0 and bool(text) and not timed_out and not is_json_error(a.agent, out)
+                    print(f"{'DONE' if ok else 'TIMED OUT' if timed_out else 'FAILED (exit %s)' % p.returncode}"
+                          f" {run_id} | {a.model} {a.effort or ''} | {time.time() - t0:.0f}s")
+                    for kind, rel, note in changes[:30]:
+                        print(f"  {kind} {rel}{note}")
+                    if len(changes) > 30:
+                        print(f"  ... and {len(changes) - 30} more files")
+                    if a.write and not changes:
+                        print("WARNING: no file changed")
+                    for w in warn:
+                        print("WARNING: " + w)
+                    for c in a.verify if ok else []:
+                        try:
+                            v = subprocess.run(c, shell=True, cwd=root, capture_output=True, text=True, encoding="utf-8",
+                                               errors="replace", stdin=subprocess.DEVNULL, timeout=600, creationflags=NO_WINDOW)
+                            code, tail = v.returncode, (v.stdout + v.stderr).strip()
+                        except subprocess.TimeoutExpired:
+                            code, tail = "timeout", ""
+                        ok = ok and code == 0
+                        print(f"CHECK {'PASS' if code == 0 else f'FAIL ({code})'}: {c}")
+                        if code != 0:
+                            print(redact(tail, values)[-1500:])
+                    print("REPORT (a claim, not proof): " + text[:a.max_chars]
+                          + (" [cut, rest in result.md]" if len(text) > a.max_chars else ""))
+                    if not text and err.strip():
+                        print("STDERR: " + err.strip()[-600:])
+                    if a.write and changes:
+                        with open(patch, encoding="utf-8") as fh:
+                            diff = fh.read()
+                        if diff.count("\n") <= a.diff:
+                            print("DIFF:\n" + diff)
+                        else:
+                            print(f"DIFF: {diff.count(chr(10))} lines, in {patch}")
+                            bdiff = "".join("".join(d) for r in build_changed
+                                            if not is_secret(r) and not (before.get(r, "") + after.get(r, "")).count("stat:")
+                                            for d in [file_diff(root, snap, r)] if d)
+                            if bdiff:
+                                print("BUILD CONFIG DIFF:\n" + bdiff)
+                    return 0 if ok else 1
+                finally:
+                    if a.write and before is not None:
+                        cleanup_secrets(root, snap, before, after)
+        finally:
+            if lock:
+                unlock_file(lock)
     finally:
-        if lock:
-            lock.close()
+        unlock_file(gpt_lock)
 
 
 def undo(a):
@@ -745,7 +1155,8 @@ def undo(a):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check")
+    c = sub.add_parser("check")
+    c.add_argument("--ack", action="store_true", help="record currently available models as known")
     sub.add_parser("models")
     r = sub.add_parser("run")
     r.add_argument("--main", choices=["claude", "codex", "agy"], default=MAIN, help="main agent for worker preference")
@@ -770,7 +1181,8 @@ def main(argv=None):
     u.add_argument("run_id")
     args = ap.parse_args(argv)
     leave_caller_dir()
-    return ({"check": check, "models": models}[args.cmd]() if args.cmd in ("check", "models")
+    return (check(ack=args.ack) if args.cmd == "check"
+            else models() if args.cmd == "models"
             else run(args) if args.cmd == "run" else undo(args))
 
 

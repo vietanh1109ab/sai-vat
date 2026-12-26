@@ -1,64 +1,55 @@
 ---
 name: sai-vat
-description: Delegate to a lower-cost agy or Codex worker from Claude Code, ChatGPT/Codex or Antigravity. Use for any task that writes anything or needs several files read, search, research, or requests like "sai vặt", "giao việc", "agy", "gpt", "codex" and "tiết kiệm token".
+description: Delegate to a lower-cost agy or Codex worker. Use for any task that writes anything or needs several files read, search, research, or "sai vặt", "giao việc", "agy", "gpt", "codex", "tiết kiệm token".
 ---
 
 # Sai vặt
 
-The app you are in is the main agent. Choose the task, brief the worker, check its work and answer the user.
-Only delegate material the user allows you to share with the worker's provider.
+You are the main agent: pick the task, brief the worker, check the work, answer the user. Only share material the user
+allows with the worker's provider. Run `scripts/delegate.py` beside this skill by absolute path, with `--dir` the
+workspace. Never call `agy` or `codex` directly.
 
-Run `scripts/delegate.py` beside this skill by absolute path. Pass the workspace via `--dir`.
+## Run
 
-## Codex
+- First delegation of a session: run `check`. On `NEW MODELS`, ask the user, then `check --ack`. Never edit
+  `~/.sai-vat/config.json` without the user's yes.
+- Before every delegation say one line (model, level, task), then run without asking.
+- Brief: goal, starting paths, constraints, the user's preferences and rejected options.
+- `--level`: `easy` (find, summarise, boilerplate), `normal` (clear feature/fix), `hard` (unclear bug, many files),
+  `design` (UI), `review` (second opinion, `--skip <vendor that wrote it>`). Use the lowest that fits.
+- A model the user or a memory named: `--agent gpt --model <id> --effort high` (no model fallback). A config file, if
+  present, limits models and order. Without one, a Codex or Antigravity main prefers the other vendor.
+- `--write` to change files, else read-only. `--image <file>`. Outside Codex: brief on stdin, `--verify "<cmd>"`,
+  `--allow "<cmd>"` (agy). Antigravity from another location: `--main agy`.
+- `--continue <run id>` corrects the same worker; `undo <run id>` reverts. Long jobs: run in the background and wait.
+  One writer per folder.
 
-Write the UTF-8 brief to a file first. Use full paths in one plain command so the rule matches. The installer fills in the script path.
-No variables, pipes, `;` or `&`.
+## Codex main
+
+Write the UTF-8 brief to a file, then run one plain command with full paths (no variables, pipes, `;`, `&`) so the
+rule matches:
 
 ```powershell
 python "{{DELEGATE_PY}}" run --level normal --dir "C:/code/project" --brief "C:/code/brief.md" --write
 ```
 
-No `--verify` or `--allow`. Run checks yourself afterwards. On failure, report the message. Do not read `delegate.py` to debug it.
-
-## All hosts
-
-Give the goal, starting paths, constraints, user preferences and rejected options.
-
-- When Codex or Antigravity leads, prefer the other vendor to save main quota (Antigravity still uses cheap `agy` for
-  `easy`). Each installation detects its host automatically; from Antigravity pass `--main agy` (or `--main codex` /
-  `--main claude`) if running from another location.
-- `--level`: `easy` (find, summarise, boilerplate), `normal` (clear feature or fix), `hard` (unclear bug, many files,
-  tricky logic), `design` (UI), `review` (second opinion; add `--skip <vendor that wrote it>`). Use the lowest that fits.
-  A model named by the user or a memory wins over `--level` (no fallback): `--agent gpt --model <id> --effort high`.
-  With `--level`, `--agent` alone restricts the pick to that agent, `--effort` overrides the level's effort, and a
-  no-change failure from a rejected model, auto-denied tool permission with no usable result, or empty output
-  automatically falls back to the next candidate (exit 3 if none left).
-- No `--write` = read-only. `--image <file>`. Outside Codex, stdin briefs, repeatable `--verify` and agy `--allow "<cmd>"` are supported.
-- `--continue <run id>` sends a correction to the same worker. `undo <run id>` reverts a run. `check` shows quota only.
-- For long jobs use background execution when supported and wait for completion. One writer per folder. Read-only runs can be parallel.
+No `--verify` or `--allow`; run checks yourself. On failure report the message; do not read `delegate.py` to debug.
 
 ## Rules
 
-1. **Do it yourself** only when you already know the answer or the brief would be longer than the edit. Put several
-   small jobs in one brief.
-2. **Exit 3 = nobody available:** ask the user whether you should do it yourself, and say who is out and how big the
-   job is. Do nothing until they say yes. The yes covers that task only. Do not substitute other subagents.
-3. **Unclear request:** ask before briefing. Visual work: one small piece shown to the user before the rest.
-4. **Never delegate** secrets, customers' data, deploys, sending, payments or deletion. Before a run, the script warns
-   if secret files are in `--dir` (the worker can read them). Write runs temporarily copy secrets for `undo`; unchanged
-   copies are deleted when the run ends, secret values are masked in the run log (best effort), while a changed or deleted secret's old copy stays in the run folder until the
-   14-day prune.
-5. **Not done until you checked.** The report is only a claim. Require passing checks, only expected files changed, and
-   the diff read (all of it for auth, money, data, deletion or build config changes; the key parts otherwise). UI: one
-   small screenshot. Research: open one or two cited lines. Distrust anything with a `WARNING`.
-6. **Wrong result:** 1st time `--continue` with the exact error; 2nd time a higher level or the other vendor; 3rd time
-   stop and ask the user. Do not quietly rewrite it yourself.
+1. Do it yourself only when you already know the answer or the brief would be longer than the edit. Batch small jobs.
+2. Exit 3 = nobody available: say who is out and how big the job is, and ask. Do nothing until a yes, which covers that
+   task only. No other subagents instead.
+3. Unclear request: ask first. Visual work: show one small piece before the rest.
+4. Never delegate secrets, customers' data, deploys, sending, payments or deletion. Heed the secret-file warning; old
+   copies of changed or deleted secrets stay in the run folder for 14 days.
+5. Not done until checked; the report is only a claim. Need passing checks, only expected files changed, and the diff
+   read (all of it for auth, money, data, deletion or build config). UI: one small screenshot. Research: open a cited
+   line. Distrust any `WARNING`.
+6. Wrong result: one `--continue` with the exact error, then the other model, then ask. No silent rewrite.
 
 ## Your own tokens
 
-- Chain shell commands into one call and trim output (`tail`, `grep`, `cut`). Never open a whole log or big file.
-- Do not re-read files, narrate steps or paste worker reports. Final answer: result, what you checked, who did it, what
-  is uncertain.
-- When the user starts unrelated work in a long session, suggest a new session in one line.
-- If the user rejects a result or a model proves good or bad at something, save one line of memory.
+Chain and trim commands; never open a whole log or big file. Do not re-read, narrate or paste worker reports. Answer:
+result, what you checked, who did it, what is uncertain. Suggest a new session for unrelated work. Save one line of
+memory when the user rejects a result or a model proves good or bad.

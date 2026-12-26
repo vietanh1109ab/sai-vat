@@ -6,7 +6,7 @@
 
 ## Cài trong 3 bước
 
-1. Chuẩn bị Windows, Python 3.10+ có lệnh `python` và ít nhất một CLI đã đăng nhập (`codex` hoặc `agy`). Để dùng popup, cần thêm ứng dụng Claude, ChatGPT hoặc Antigravity trên máy, Tkinter và Pillow (`python -m pip install Pillow` nếu thiếu).
+1. Chuẩn bị Windows, Python 3.10+ có lệnh `python` và ít nhất một CLI đã đăng nhập (`codex` hoặc `agy`). Với worker `gpt`, bắt buộc cài Codex CLI độc lập qua npm (`npm install -g @openai/codex@latest`) và có trên `PATH` (không dùng bản đi kèm VS Code hay ứng dụng desktop). Để dùng popup, cần thêm ứng dụng Claude, ChatGPT hoặc Antigravity trên máy, Tkinter và Pillow (`python -m pip install Pillow` nếu thiếu).
 2. Tải ZIP, giải nén vào thư mục bạn có quyền ghi và muốn giữ lâu dài. Mở PowerShell tại đó.
 3. Chạy `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`. Thêm `-NoPopup` nếu chỉ cần skill, hoặc `-Yes` để ghi đè thư mục skill cũ không cần hỏi. Mở lại Claude Code, Codex hoặc Antigravity để nhận skill.
 
@@ -26,6 +26,27 @@ Thêm `-NoCodexRule` để bỏ qua bước tạo rule. Với bản Codex, hãy 
 
 ![Cua trên cửa sổ Claude](docs/popup-claude.png)
 *Cua trên cửa sổ Claude.*
+
+## Khóa mô hình và nhiều tài khoản Codex (`~/.sai-vat/config.json`)
+
+Bạn có thể tự tạo tệp tùy chọn `~/.sai-vat/config.json` (trình cài không bao giờ tự tạo hay sửa tệp này) để khóa danh sách mô hình và mức `effort` mà worker được phép chạy:
+
+```json
+{
+  "levels": {
+    "easy": [["agy", "gemini-4-neon-high", null], ["gpt", "gpt-6.3-astra", "high"]],
+    "normal": [["agy", "gemini-4-neon-high", null], ["gpt", "gpt-6.3-astra", "high"]],
+    "hard": [["gpt", "gpt-6.3-astra", "high"], ["agy", "gemini-4-carbon-high", null]],
+    "design": [["gpt", "gpt-6.3-astra", "high"]],
+    "review": [["gpt", "gpt-6.3-astra", "high"], ["agy", "gemini-4-carbon-high", null]]
+  },
+  "codex_homes": ["~/.codex-nick2", "~/.codex-nick3"]
+}
+```
+
+- Khi có tệp này, `levels` thay thế hoàn toàn danh sách mặc định; mọi `--model`, `--effort` hoặc `--continue` ngoài danh sách đều bị từ chối. Nếu tệp hỏng hoặc sai định dạng, script dừng ngay và không quay về mặc định.
+- `codex_homes` (tùy chọn) thử lần lượt các hồ sơ Codex đủ hạn mức, chỉ cho chạy tối đa một worker `gpt` cùng lúc trên máy và lưu lại hồ sơ đã dùng cho `--continue`.
+- Lệnh `check` hiện hạn mức từng hồ sơ, liệt kê mô hình hiện có và báo `NEW MODELS` khi xuất hiện mô hình mới (dùng `check --ack` để ghi nhận vào `~/.sai-vat/known-models.json`).
 
 ## Chọn cửa sổ và thêm tài khoản
 
@@ -49,6 +70,6 @@ Chạy `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1` t�
 
 ## English summary
 
-Delegate tasks from Claude Code, ChatGPT/Codex or Antigravity to a lower-cost `agy` or Codex worker. Run `install.ps1` to install the skill for all three apps and the Windows quota mascot with Startup auto-start (`-NoPopup` to skip the popup, `-Yes` to replace existing skills without prompting), or `uninstall.ps1` to remove them.
+Delegate tasks from Claude Code, ChatGPT/Codex or Antigravity to a lower-cost `agy` or Codex worker (the standalone npm `@openai/codex` CLI on `PATH` is required for `gpt` workers). Optional `~/.sai-vat/config.json` locks allowed worker models/efforts and can list multiple `codex_homes`. Run `install.ps1` to install the skill for all three apps and the Windows quota mascot with Startup auto-start (`-NoPopup` to skip the popup, `-Yes` to replace existing skills without prompting), or `uninstall.ps1` to remove them.
 
 Not affiliated with OpenAI, Anthropic or Google.
